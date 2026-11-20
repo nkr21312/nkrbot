@@ -10,12 +10,18 @@ import helmet from "helmet";
 import rateLimit from "express-rate-limit";
 import crypto from "node:crypto";
 import { ChannelType } from "discord.js";
-import { ObjectId } from "mongodb";
+import { ObjectId, GridFSBucket } from "mongodb";
 
 const BCRYPT_COST = 12;
 const MAX_FAILED_LOGINS = 5;
 const LOCK_MS = 15 * 60 * 1000;
 const CODE_TTL_MS = 10 * 60 * 1000;
+
+// Dashboard login ends after this much INACTIVITY. Every page load / click resets the timer.
+// Default 3 hours; change with the DASHBOARD_IDLE_HOURS environment variable (0.25 - 168).
+const SESSION_IDLE_HOURS = Math.min(168, Math.max(0.25, Number(process.env.DASHBOARD_IDLE_HOURS) || 3));
+const SESSION_IDLE_MS = Math.round(SESSION_IDLE_HOURS * 60 * 60 * 1000);
+const IDLE_LABEL = SESSION_IDLE_HOURS === 1 ? "1 hour" : `${SESSION_IDLE_HOURS} hours`;
 
 // ============================================================
 // Crypto helpers
@@ -93,6 +99,11 @@ table{width:100%;border-collapse:collapse;font-size:14px}
 td,th{padding:8px;border-bottom:1px solid #343746;text-align:left;vertical-align:top}
 .muted{color:#9a9db0;font-size:13px}
 a{color:#8ea1ff}
+details.cmd{border:1px solid #343746;border-radius:8px;margin:8px 0;background:#1f212a}
+details.cmd>summary{cursor:pointer;padding:10px 12px;list-style:revert}
+details.cmd .cmdbody{padding:0 12px 12px}
+select[multiple]{min-height:90px}
+button.small{padding:6px 12px;margin:0;font-size:13px}
 `;
 
 function page({ title, body, user, csrf, flash }) {
@@ -184,6 +195,31 @@ export const SETTINGS_SCHEMA = [
       { key: "xpCooldownSeconds", type: "int", min: 0, max: 600, def: 0, label: "XP cooldown per member (seconds, 0 = none)", help: "A cooldown stops people farming XP by spamming." },
       { key: "levelUpChannelId", type: "channel", def: null, label: "Level-up announcement channel" }
     ]
+  },
+  {
+    title: "⌨️ Slash command settings",
+    help: "General rules for slash commands. Per-command settings (on/off, channels, allowed roles, blocked roles, cooldown) are in the \"Slash commands\" card at the bottom of this page.",
+    fields: [
+      { key: "cmdStaffBypass", type: "bool", def: true, label: "Members with Manage Server skip role rules and cooldowns", help: "They still obey a command being switched off or limited to certain channels." },
+      { key: "cmdLogEnabled", type: "bool", def: false, label: "Log every slash command that is used" },
+      { key: "cmdLogChannelId", type: "channel", def: null, label: "Command-log channel", help: "Make this channel private (staff only). Shows who ran which command, with its options." }
+    ]
+  },
+  {
+    title: "📦 Channel archive (/archive)",
+    help: "/archive saves a channel's chat history as .txt or .json files. The person running it must also be able to read that channel. Attachments are saved as links (Discord links eventually expire).",
+    fields: [
+      { key: "archiveEnabled", type: "bool", def: true, label: "Enable /archive" },
+      { key: "archiveRoleIds", type: "roles", def: [], label: "Roles allowed to use /archive", help: "Hold Ctrl (or Cmd) to select several. Members with Manage Server can always archive. Everyone else needs one of these roles." },
+      { key: "archiveDestination", type: "select", def: "dm", label: "Where the archive files are stored", options: [
+        { value: "dashboard", label: "Dashboard (saved in the database — download from the 'Saved archives' card below)" },
+        { value: "channel", label: "A Discord channel (choose it below)" },
+        { value: "dm", label: "DM to the person who ran /archive" }
+      ] },
+      { key: "archiveChannelId", type: "channel", def: null, label: "Archive channel (used when stored in a Discord channel)", help: "Make this channel private (staff only): archives of private channels would otherwise be visible to everyone who can see it." },
+      { key: "archiveDefaultFormat", type: "select", def: "txt", label: "Default file format", options: [{ value: "txt", label: "Text (.txt)" }, { value: "json", label: "JSON (.json)" }] },
+      { key: "archiveMaxMessages", type: "int", min: 100, max: 50000, def: 5000, label: "Max messages per archive", help: "Newest messages first. Files over 8 MB are split into parts." }
+    ]
   }
 ];
 
@@ -194,6 +230,12 @@ export const SETTINGS_DEFAULTS = Object.fromEntries(
 // Validates form input against the schema — never trusts the browser.
 export function sanitizeSettings(body, guild, commandNames = []) {
   const out = {};
+  const toArr = v => (v === undefined ? [] : Array.isArray(v) ? v : [v]);
+  // Only role IDs that really exist in this server (and never @everyone)
+  const validRoleIds = v => [...new Set(toArr(v).map(String))].filter(id => {
+    const r = guild.roles.cache.get(id);
+    return r && r.id !== guild.id;
+  });
   for (const f of SETTINGS_SCHEMA.flatMap(s => s.fields)) {
     const raw = body[f.key];
     switch (f.type) {
@@ -218,6 +260,9 @@ export function sanitizeSettings(body, guild, commandNames = []) {
         out[f.key] = r && r.id !== guild.id && !r.managed ? r.id : null;
         break;
       }
+      case "roles":
+        out[f.key] = validRoleIds(raw);
+        break;
       default: {
         const t = String(raw ?? "").replace(/\r\n/g, "\n").trim().slice(0, f.maxLen || 200);
         out[f.key] = t || f.def || "";
@@ -225,7 +270,6 @@ export function sanitizeSettings(body, guild, commandNames = []) {
     }
   }
   // ---- slash-command rules (only names the bot really has are accepted) ----
-  const toArr = v => (v === undefined ? [] : Array.isArray(v) ? v : [v]);
   const rules = {};
   for (const name of commandNames) {
     if (name === "dashboard") continue; // never lock people out of the link command
@@ -234,7 +278,13 @@ export function sanitizeSettings(body, guild, commandNames = []) {
       const ch = guild.channels.cache.get(id);
       return ch && ch.type === ChannelType.GuildText;
     });
-    if (!enabled || channels.length) rules[name] = { enabled, channels };
+    const roles = validRoleIds(body[`cmd_${name}_ro`]);          // only these roles may use it (empty = everyone)
+    const blockedRoles = validRoleIds(body[`cmd_${name}_bl`]);   // these roles may never use it
+    const cdRaw = parseInt(body[`cmd_${name}_cd`], 10);
+    const cooldown = Number.isInteger(cdRaw) ? Math.min(3600, Math.max(0, cdRaw)) : 0; // seconds per member
+    if (!enabled || channels.length || roles.length || blockedRoles.length || cooldown > 0) {
+      rules[name] = { enabled, channels, roles, blockedRoles, cooldown };
+    }
   }
   out.commandRules = rules;
 
@@ -246,19 +296,47 @@ export function renderCommandCard(names, cfg, guild) {
   const chans = guild.channels.cache
     .filter(c => c.type === ChannelType.GuildText)
     .sort((a, b) => a.rawPosition - b.rawPosition);
+  const roleList = guild.roles.cache
+    .filter(r => r.id !== guild.id)
+    .sort((a, b) => b.position - a.position);
+  const roleOpts = sel => roleList.map(r => `<option value="${esc(r.id)}"${sel.has(r.id) ? " selected" : ""}>@${esc(r.name)}</option>`).join("");
+
   const rows = names
     .filter(n => n !== "dashboard")
     .map(name => {
+      const n = esc(name);
       const r = rules[name] || {};
       const on = r.enabled !== false;
-      const sel = new Set(r.channels || []);
-      const opts = chans.map(c => `<option value="${esc(c.id)}"${sel.has(c.id) ? " selected" : ""}>#${esc(c.name)}</option>`).join("");
-      return `<tr><td><b>/${esc(name)}</b></td><td><input type="checkbox" name="cmd_${esc(name)}_on" value="1"${on ? " checked" : ""} aria-label="Enable /${esc(name)}"></td><td><select multiple size="3" name="cmd_${esc(name)}_ch" aria-label="Allowed channels for /${esc(name)}">${opts}</select></td></tr>`;
+      const chSel = new Set(r.channels || []);
+      const allowSel = new Set(r.roles || []);
+      const blockSel = new Set(r.blockedRoles || []);
+      const cd = Number.isInteger(r.cooldown) ? r.cooldown : 0;
+
+      const badges = [];
+      if (!on) badges.push("🚫 off");
+      if (chSel.size) badges.push(`${chSel.size} channel${chSel.size > 1 ? "s" : ""}`);
+      if (allowSel.size) badges.push(`${allowSel.size} allowed role${allowSel.size > 1 ? "s" : ""}`);
+      if (blockSel.size) badges.push(`${blockSel.size} blocked role${blockSel.size > 1 ? "s" : ""}`);
+      if (cd > 0) badges.push(`${cd}s cooldown`);
+
+      const chOpts = chans.map(c => `<option value="${esc(c.id)}"${chSel.has(c.id) ? " selected" : ""}>#${esc(c.name)}</option>`).join("");
+
+      return `<details class="cmd"><summary><b>/${n}</b> <span class="muted">${badges.length ? badges.join(" · ") : "default (everyone, everywhere)"}</span></summary>
+<div class="cmdbody">
+<div class="check"><input type="checkbox" id="c_${n}_on" name="cmd_${n}_on" value="1"${on ? " checked" : ""}><label for="c_${n}_on" style="margin:0">Enabled</label></div>
+<label for="c_${n}_ch">Allowed channels</label><select multiple size="4" id="c_${n}_ch" name="cmd_${n}_ch">${chOpts}</select>
+<div class="hint">None selected = works in every channel.</div>
+<label for="c_${n}_ro">Allowed roles</label><select multiple size="5" id="c_${n}_ro" name="cmd_${n}_ro">${roleOpts(allowSel)}</select>
+<div class="hint">None selected = every role can use it. If you pick roles, ONLY those roles can.</div>
+<label for="c_${n}_bl">Blocked roles</label><select multiple size="5" id="c_${n}_bl" name="cmd_${n}_bl">${roleOpts(blockSel)}</select>
+<div class="hint">These roles can never use it (this wins over Allowed roles).</div>
+<label for="c_${n}_cd">Cooldown per member (seconds, 0 = none)</label><input type="number" id="c_${n}_cd" name="cmd_${n}_cd" min="0" max="3600" value="${esc(cd)}">
+</div></details>`;
     })
     .join("");
   return `<div class="card"><h2>⌨️ Slash commands</h2>
-<p class="muted">Turn commands on/off and limit WHERE they work. Pick no channels = works everywhere. Hold Ctrl (or Cmd) to select several. Discord can't hide a command from the command list per channel, so the bot refuses it with a message instead. /dashboard is always allowed so you can't lock yourself out.</p>
-<table><tr><th>Command</th><th>Enabled</th><th>Allowed channels</th></tr>${rows}</table></div>`;
+<p class="muted">Click a command to open its settings. You can turn it on/off and limit WHERE (channels) and WHO (allowed / blocked roles) can use it, plus a cooldown. Hold Ctrl (or Cmd) to select several. Discord can't hide a command from the command list per channel or role, so the bot refuses it with a message instead. Members with Manage Server skip the role rules and cooldown (see "Slash command settings"). /dashboard is always allowed so you can't lock yourself out.</p>
+${rows}</div>`;
 }
 
 export function renderField(f, cfg, guild) {
@@ -288,6 +366,15 @@ export function renderField(f, cfg, guild) {
         .join("");
       return `<label for="${id}">${esc(f.label)}</label><select id="${id}" name="${f.key}"><option value="">— none —</option>${opts}</select>${hint}`;
     }
+    case "roles": {
+      const sel = new Set(Array.isArray(v) ? v : []);
+      const opts = guild.roles.cache
+        .filter(r => r.id !== guild.id)
+        .sort((a, b) => b.position - a.position)
+        .map(r => `<option value="${esc(r.id)}"${sel.has(r.id) ? " selected" : ""}>@${esc(r.name)}</option>`)
+        .join("");
+      return `<label for="${id}">${esc(f.label)}</label><select multiple size="6" id="${id}" name="${f.key}">${opts}</select>${hint}`;
+    }
     case "textarea":
       return `<label for="${id}">${esc(f.label)}</label><textarea id="${id}" name="${f.key}" maxlength="${f.maxLen || 500}">${esc(v)}</textarea>${hint}`;
     default:
@@ -311,7 +398,10 @@ export function createDashboard({ client, db, mongoClient, getGuildConfig, setGu
   const linkCodes = db.collection("linkCodes");
   const modActions = db.collection("modActions");
   const warnings = db.collection("warnings");
+  const archiveFiles = db.collection("archives.files");               // GridFS file records written by /archive
+  const archiveBucket = new GridFSBucket(db, { bucketName: "archives" });
 
+  archiveFiles.createIndex({ "metadata.guildId": 1, uploadDate: -1 }).catch(console.error);
   users.createIndex({ username: 1 }, { unique: true }).catch(console.error);
   linkCodes.createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }).catch(console.error);
   modActions.createIndex({ guildId: 1, time: -1 }).catch(console.error);
@@ -343,18 +433,18 @@ export function createDashboard({ client, db, mongoClient, getGuildConfig, setGu
       secret: process.env.SESSION_SECRET,
       resave: false,
       saveUninitialized: false,
-      rolling: true,
+      rolling: true, // every request pushes the expiry forward => the timeout counts INACTIVITY, not total time
       store: MongoStore.create({
         client: mongoClient,
         dbName: "nkrbot",
         collectionName: "webSessions",
-        ttl: 60 * 60 * 24 * 7
+        ttl: Math.round(SESSION_IDLE_MS / 1000) // session is deleted from the database after this much inactivity
       }),
       cookie: {
         httpOnly: true,
         sameSite: "lax",
         secure: "auto", // requires app.set("trust proxy", 1) behind Render
-        maxAge: 1000 * 60 * 60 * 24 * 7,
+        maxAge: SESSION_IDLE_MS, // browser forgets the cookie after the same idle time
         path: "/dashboard"
       }
     })
@@ -457,7 +547,8 @@ export function createDashboard({ client, db, mongoClient, getGuildConfig, setGu
 <form method="post" action="/dashboard/login">${csrfInput(csrf)}
 <label>Username</label><input type="text" name="username" required maxlength="24" autocomplete="username">
 <label>Password</label><input type="password" name="password" required maxlength="72" autocomplete="current-password">
-<button type="submit">Log in</button></form></div>`;
+<button type="submit">Log in</button></form>
+<p class="muted" style="margin-top:14px">For security, you are logged out automatically after ${IDLE_LABEL} of inactivity.</p></div>`;
 
   router.get("/login", (req, res) => {
     if (req.user) return res.redirect("/dashboard");
@@ -554,11 +645,27 @@ export function createDashboard({ client, db, mongoClient, getGuildConfig, setGu
       ? actions.map(a => `<tr><td class="muted">${a.caseId ? "#" + esc(a.caseId) : "—"}</td><td>${esc(a.action)}</td><td>${esc(a.targetTag)}</td><td>${esc(a.moderatorTag)}</td><td>${esc((a.reason || "").slice(0, 80))}</td><td class="muted">${esc(new Date(a.time).toISOString().replace("T", " ").slice(0, 16))}</td></tr>`).join("")
       : `<tr><td colspan="6" class="muted">No actions recorded yet.</td></tr>`;
 
-    const flash = req.query.saved ? { type: "ok", msg: "Settings saved." } : null;
+    const flash = req.query.saved
+      ? { type: "ok", msg: "Settings saved." }
+      : req.query.archdel
+        ? { type: "ok", msg: "Archive file deleted." }
+        : null;
+
+    // Archive files stored by /archive when the destination is "Dashboard"
+    const archives = await archiveFiles.find({ "metadata.guildId": guild.id }).sort({ uploadDate: -1 }).limit(50).toArray();
+    const archiveRows = archives.length
+      ? archives.map(a => {
+          const m = a.metadata || {};
+          const size = a.length >= 1048576 ? `${(a.length / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(a.length / 1024))} KB`;
+          const part = m.parts > 1 ? ` (part ${m.part}/${m.parts})` : "";
+          return `<tr><td>${esc(a.filename)}${esc(part)}<div class="muted">#${esc(m.channelName || "?")} · ${esc(m.messageCount ?? "?")} messages · by ${esc(m.requestedByTag || "?")}</div></td><td class="muted">${esc(size)}</td><td class="muted">${esc(new Date(a.uploadDate).toISOString().replace("T", " ").slice(0, 16))}</td><td style="white-space:nowrap"><a href="/dashboard/guild/${esc(guild.id)}/archive/${esc(a._id.toString())}">Download</a></td><td><form method="post" action="/dashboard/guild/${esc(guild.id)}/archive/${esc(a._id.toString())}/delete">${csrfInput(req.session.csrf)}<button class="danger small" type="submit">Delete</button></form></td></tr>`;
+        }).join("")
+      : `<tr><td colspan="5" class="muted">No saved archives. Set the archive storage to "Dashboard" and run /archive in Discord.</td></tr>`;
 
     render(req, res, guild.name, `
 <div class="card"><h2>${esc(guild.name)}</h2><p class="muted">${guild.memberCount} members · ${warnCount} warnings stored</p></div>
 <form method="post" action="/dashboard/guild/${esc(guild.id)}/settings">${csrfInput(req.session.csrf)}${sections}<button class="save" type="submit">Save all settings</button></form>
+<div class="card" style="margin-top:18px"><h2>📦 Saved archives</h2><p class="muted">Channel archives stored in the database (newest 50). Download them before deleting.</p><table><tr><th>File</th><th>Size</th><th>Created (UTC)</th><th></th><th></th></tr>${archiveRows}</table></div>
 <div class="card" style="margin-top:18px"><h2>Recent mod actions</h2><table><tr><th>ID</th><th>Action</th><th>User</th><th>Moderator</th><th>Reason</th><th>When (UTC)</th></tr>${rows}</table></div>
 <div class="card"><h2>Unlink</h2><p class="muted">Removes this server from your web account. Run /dashboard in Discord to link again.</p>
 <form method="post" action="/dashboard/guild/${esc(guild.id)}/unlink">${csrfInput(req.session.csrf)}<button class="danger" type="submit">Unlink server</button></form></div>`, flash);
@@ -567,6 +674,30 @@ export function createDashboard({ client, db, mongoClient, getGuildConfig, setGu
   router.post("/guild/:id/settings", requireAuth, requireGuild, verifyCsrf, async (req, res) => {
     await setGuildConfig(req.guild.id, sanitizeSettings(req.body, req.guild, getCommandNames()));
     res.redirect(`/dashboard/guild/${req.guild.id}?saved=1`);
+  });
+
+  // ---------- Saved channel archives (download / delete) ----------
+  const parseFileId = raw => { try { return new ObjectId(String(raw)); } catch { return null; } };
+
+  router.get("/guild/:id/archive/:fileId", requireAuth, requireGuild, async (req, res) => {
+    const fid = parseFileId(req.params.fileId);
+    // The guildId filter means one server's archives can never be downloaded through another server's URL
+    const file = fid ? await archiveFiles.findOne({ _id: fid, "metadata.guildId": req.guild.id }) : null;
+    if (!file) {
+      return render(req, res, "Not found", `<div class="card"><h2>File not found</h2><p><a href="/dashboard/guild/${esc(req.guild.id)}">Back</a></p></div>`, null, 404);
+    }
+    const isJson = String(file.filename).endsWith(".json");
+    res.setHeader("Content-Type", isJson ? "application/json; charset=utf-8" : "text/plain; charset=utf-8");
+    res.setHeader("Content-Disposition", `attachment; filename="${String(file.filename).replace(/[^\w.\-]/g, "_")}"`);
+    res.setHeader("Cache-Control", "private, no-store");
+    archiveBucket.openDownloadStream(fid).on("error", () => res.end()).pipe(res);
+  });
+
+  router.post("/guild/:id/archive/:fileId/delete", requireAuth, requireGuild, verifyCsrf, async (req, res) => {
+    const fid = parseFileId(req.params.fileId);
+    const file = fid ? await archiveFiles.findOne({ _id: fid, "metadata.guildId": req.guild.id }) : null;
+    if (file) await archiveBucket.delete(fid).catch(err => console.error("archive delete failed:", err.message));
+    res.redirect(`/dashboard/guild/${req.guild.id}?archdel=1`);
   });
 
   router.post("/guild/:id/unlink", requireAuth, requireGuild, verifyCsrf, async (req, res) => {

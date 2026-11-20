@@ -3,7 +3,7 @@
 import dotenv from "dotenv";
 dotenv.config({ path: "./tokens.env" });
 
-import { MongoClient } from "mongodb";
+import { MongoClient, GridFSBucket } from "mongodb";
 
 // === Imports ===
 import {
@@ -209,6 +209,192 @@ async function setModLogChannel(guildId, channelId) {
 
 async function getModLogChannelId(guildId) {
   return (await getGuildConfig(guildId)).modLogChannelId || null;
+}
+
+// ===== Slash command rules (set in the web dashboard: on/off, channels, allowed/blocked roles, cooldown) =====
+const commandCooldowns = new Map(); // "guildId:cmd:userId" -> last use timestamp
+
+// Returns an error string if the user may NOT run the command, otherwise null
+async function checkCommandAccess(interaction, cmd) {
+  if (!interaction.guild || cmd === "dashboard") return null; // /dashboard is never restricted (no lock-outs)
+
+  const cfg = await getGuildConfig(interaction.guild.id);
+  const rule = cfg.commandRules?.[cmd];
+  if (!rule) return null;
+
+  if (rule.enabled === false) return `❌ /${cmd} is disabled in this server.`;
+
+  // Channel limit (threads inherit their parent channel's rule)
+  const allowedChannels = rule.channels || [];
+  const parent = interaction.channel?.parentId;
+  if (allowedChannels.length && !allowedChannels.includes(interaction.channelId) && !(parent && allowedChannels.includes(parent))) {
+    return `❌ /${cmd} can only be used in ${allowedChannels.map(id => `<#${id}>`).join(", ")}.`;
+  }
+
+  // Manage Server members skip role rules + cooldowns (can be turned off in the dashboard)
+  if (cfg.cmdStaffBypass !== false && interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild)) return null;
+
+  const has = id => interaction.member?.roles?.cache?.has(id);
+  if (rule.blockedRoles?.some(has)) return `❌ Your role isn't allowed to use /${cmd}.`;
+  if (rule.roles?.length && !rule.roles.some(has)) {
+    return `❌ /${cmd} is limited to: ${rule.roles.map(id => `<@&${id}>`).join(", ")}.`;
+  }
+
+  if (rule.cooldown > 0) {
+    const key = `${interaction.guild.id}:${cmd}:${interaction.user.id}`;
+    const now = Date.now();
+    const last = commandCooldowns.get(key) || 0;
+    const left = Math.ceil((last + rule.cooldown * 1000 - now) / 1000);
+    if (left > 0) return `⏳ /${cmd} is on cooldown. Try again in ${left}s.`;
+    commandCooldowns.set(key, now);
+    if (commandCooldowns.size > 5000) {
+      for (const [k, t] of commandCooldowns) if (now - t > 3600 * 1000) commandCooldowns.delete(k);
+    }
+  }
+  return null;
+}
+
+// Optional: post every slash command use to a staff channel (dashboard setting)
+async function logCommandUse(interaction) {
+  const cfg = await getGuildConfig(interaction.guild.id);
+  if (!cfg.cmdLogEnabled || !cfg.cmdLogChannelId) return;
+  const ch = interaction.guild.channels.cache.get(cfg.cmdLogChannelId);
+  if (!ch || !ch.isTextBased()) return;
+  await ch.send({
+    embeds: [{
+      color: 0x2B2D31,
+      title: "Command used",
+      description: String(interaction.toString()).slice(0, 1000),
+      fields: [
+        { name: "User", value: `<@${interaction.user.id}> (${interaction.user.tag})`, inline: true },
+        { name: "Channel", value: `<#${interaction.channelId}>`, inline: true }
+      ],
+      footer: { text: `User ID: ${interaction.user.id}` },
+      timestamp: new Date()
+    }],
+    allowedMentions: { parse: [] }
+  });
+}
+
+// ===== Channel archive (/archive) =====
+const archiveBucket = new GridFSBucket(db, { bucketName: "archives" }); // "Dashboard" destination stores files here
+const archiveBusy = new Set(); // one archive per server at a time
+const MAX_ARCHIVE_FILE_BYTES = 8 * 1024 * 1024; // each file stays under Discord's upload limit
+
+function archiveLine(m) {
+  const ts = new Date(m.createdTimestamp).toISOString().replace("T", " ").slice(0, 19) + " UTC";
+  let line = `[${ts}] ${m.author?.tag ?? "Unknown"} (${m.author?.id ?? "?"})`;
+  if (m.reference?.messageId) line += ` ↪ reply to ${m.reference.messageId}`;
+  line += `: ${m.cleanContent || (m.system ? "(system message)" : "")}`;
+  if (m.editedTimestamp) line += " (edited)";
+  for (const a of m.attachments.values()) line += `\n    📎 ${a.name} — ${a.url}`;
+  if (m.embeds.length) line += `\n    [${m.embeds.length} embed(s)]`;
+  return line;
+}
+
+function archiveJson(m) {
+  return JSON.stringify({
+    id: m.id,
+    time: new Date(m.createdTimestamp).toISOString(),
+    edited: m.editedTimestamp ? new Date(m.editedTimestamp).toISOString() : null,
+    author: { id: m.author?.id ?? null, tag: m.author?.tag ?? null, bot: !!m.author?.bot },
+    content: m.content,
+    replyTo: m.reference?.messageId ?? null,
+    pinned: m.pinned,
+    attachments: [...m.attachments.values()].map(a => ({ name: a.name, url: a.url, size: a.size })),
+    embeds: m.embeds.length
+  });
+}
+
+function chunkByBytes(parts, max) {
+  const chunks = [];
+  let cur = [], size = 0;
+  for (const p of parts) {
+    const b = Buffer.byteLength(p) + 2;
+    if (cur.length && size + b > max) { chunks.push(cur); cur = []; size = 0; }
+    cur.push(p);
+    size += b;
+  }
+  if (cur.length) chunks.push(cur);
+  return chunks;
+}
+
+// messages: oldest -> newest. Returns [{ name, data: Buffer }]
+function buildArchiveFiles(channel, guild, messages, format, archivedBy) {
+  const safe = String(channel.name).replace(/[^\w-]+/g, "_").slice(0, 60) || "channel";
+  const day = new Date().toISOString().slice(0, 10);
+  const parts = messages.map(format === "json" ? archiveJson : archiveLine);
+  const chunks = chunkByBytes(parts, MAX_ARCHIVE_FILE_BYTES - 2000);
+  const total = chunks.length || 1;
+
+  return (chunks.length ? chunks : [[]]).map((chunk, i) => {
+    const suffix = total > 1 ? `-part${i + 1}of${total}` : "";
+    const name = `archive-${safe}-${day}${suffix}.${format === "json" ? "json" : "txt"}`;
+    let body;
+    if (format === "json") {
+      body = `[\n${chunk.join(",\n")}\n]`;
+    } else {
+      body =
+        `Archive of #${channel.name} (${channel.id}) — ${guild.name}\n` +
+        `Archived by ${archivedBy} on ${new Date().toISOString()}\n` +
+        `Messages in this file: ${chunk.length} (part ${i + 1}/${total})\n` +
+        `${"=".repeat(60)}\n\n${chunk.join("\n")}\n`;
+    }
+    return { name, data: Buffer.from(body, "utf8") };
+  });
+}
+
+function storeArchiveFile(file, metadata) {
+  return new Promise((resolve, reject) => {
+    const up = archiveBucket.openUploadStream(file.name, { metadata });
+    up.on("error", reject);
+    up.on("finish", () => resolve(up.id));
+    up.end(file.data);
+  });
+}
+
+// Sends/stores the files where the dashboard says. Returns a description of where they went. Throws on failure.
+async function deliverArchive({ interaction, guild, cfg, files, channel, count, format }) {
+  const dest = cfg.archiveDestination;
+
+  if (dest === "dashboard") {
+    for (const [i, f] of files.entries()) {
+      await storeArchiveFile(f, {
+        guildId: guild.id,
+        channelId: channel.id,
+        channelName: channel.name,
+        requestedById: interaction.user.id,
+        requestedByTag: interaction.user.tag,
+        messageCount: count,
+        format,
+        part: i + 1,
+        parts: files.length
+      });
+    }
+    return DASHBOARD_URL
+      ? `saved to the dashboard (download it at ${DASHBOARD_URL}/dashboard → your server → Saved archives)`
+      : "saved to the dashboard (Saved archives)";
+  }
+
+  if (dest === "channel") {
+    if (!cfg.archiveChannelId) throw new Error("No archive channel is set. An admin must choose one in the dashboard.");
+    const out = await client.channels.fetch(cfg.archiveChannelId).catch(() => null);
+    if (!out || !out.isTextBased()) throw new Error("The configured archive channel no longer exists.");
+    const perms = out.permissionsFor(guild.members.me);
+    if (!perms?.has(PermissionFlagsBits.SendMessages) || !perms.has(PermissionFlagsBits.AttachFiles)) {
+      throw new Error("I need Send Messages + Attach Files in the archive channel.");
+    }
+    await out.send({
+      content: `📦 Archive of <#${channel.id}> — **${count}** messages, requested by <@${interaction.user.id}>`,
+      allowedMentions: { parse: [] }
+    });
+    for (const f of files) await out.send({ files: [{ attachment: f.data, name: f.name }] });
+    return `posted in <#${out.id}>`;
+  }
+
+  // "dm"
+  for (const f of files) await interaction.user.send({ files: [{ attachment: f.data, name: f.name }] });
+  return "sent to your DMs";
 }
 
 // === Discord client ===
@@ -583,7 +769,30 @@ const commands = [
     .setName("dashboard")
     .setDescription("Get a one-time code to link this server to the web dashboard")
     .setDMPermission(false)
-    .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild)
+    .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild),
+
+  // ===== NEW: save a channel's chat to files (who may use it + where it is stored: web dashboard) =====
+  // No default permission on purpose: members with an allowed role must be able to see it. Checked in code.
+  new SlashCommandBuilder()
+    .setName("archive")
+    .setDescription("Save a channel's chat history to text/JSON files")
+    .setDMPermission(false)
+    .addChannelOption(o =>
+      o.setName("channel")
+        .setDescription("Channel to archive (default: this one)")
+        .addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement, ChannelType.PublicThread, ChannelType.PrivateThread)
+    )
+    .addIntegerOption(o =>
+      o.setName("limit")
+        .setDescription("Newest N messages to save (default: the server maximum)")
+        .setMinValue(1)
+        .setMaxValue(50000)
+    )
+    .addStringOption(o =>
+      o.setName("format")
+        .setDescription("File format (default: server setting)")
+        .addChoices({ name: "Text (.txt)", value: "txt" }, { name: "JSON (.json)", value: "json" })
+    )
 ];
 
 // === Register slash commands ===
@@ -640,20 +849,10 @@ async function handleInteraction(interaction) {
   const cmd = interaction.commandName;
 
   try {
-    // ===== Per-server command rules from the dashboard (enabled + allowed channels) =====
-    if (interaction.guild && cmd !== "dashboard") {
-      const rule = (await getGuildConfig(interaction.guild.id)).commandRules?.[cmd];
-      if (rule) {
-        if (rule.enabled === false) {
-          return interaction.reply({ content: `❌ /${cmd} is disabled in this server.`, flags: 64 });
-        }
-        const allowed = rule.channels || [];
-        const parent = interaction.channel?.parentId; // threads inherit their parent channel's rule
-        if (allowed.length && !allowed.includes(interaction.channelId) && !(parent && allowed.includes(parent))) {
-          return interaction.reply({ content: `❌ /${cmd} can only be used in ${allowed.map(id => `<#${id}>`).join(", ")}.`, flags: 64 });
-        }
-      }
-    }
+    // ===== Per-server command rules from the dashboard (on/off, channels, allowed/blocked roles, cooldown) =====
+    const denied = await checkCommandAccess(interaction, cmd);
+    if (denied) return interaction.reply({ content: denied, flags: 64 });
+    if (interaction.guild) logCommandUse(interaction).catch(err => console.error("Command log failed:", err.message));
 
     // AI ask
     if (cmd === "ask") {
@@ -687,7 +886,8 @@ async function handleInteraction(interaction) {
           description:
             "**/ask** • Ask the AI\n**/donate** • Support\n**/level** • Check your level (Group Server)\n**/leaderboard** • See top users (Group Server)\n" +
             "**/setmodlog** • Set this server's mod-log channel (Manage Server)\n**/dashboard** • Get a code to link this server to the web dashboard (Manage Server)\n\n" +
-            "**Moderation:** /kick /ban /softban /unban /mute /unmute /warn /warnings /userlogs /clearlogs /editreason /clear",
+            "**Moderation:** /kick /ban /softban /unban /mute /unmute /warn /warnings /userlogs /clearlogs /editreason /clear\n" +
+            "**/archive** • Save a channel's chat to files (allowed roles and storage are set in the dashboard)",
           color: 0x5865f2
         }],
         flags: 64
@@ -1239,6 +1439,86 @@ async function handleInteraction(interaction) {
         flags: 64
       });
       await sendLog(client, `✏️ ${interaction.user.tag} changed the reason of action #${caseId} in ${interaction.guild.name}`);
+    }
+
+    // ===== NEW: archive a channel's chat =====
+    if (cmd === "archive") {
+      const guild = interaction.guild;
+      const cfg = await getGuildConfig(guild.id);
+
+      if (!cfg.archiveEnabled) {
+        return interaction.reply({ content: "❌ /archive is turned off in this server.", flags: 64 });
+      }
+
+      // Who may use it: Manage Server, or any role picked in the dashboard
+      const isStaff = interaction.memberPermissions.has(PermissionFlagsBits.ManageGuild);
+      const allowedRoles = new Set(Array.isArray(cfg.archiveRoleIds) ? cfg.archiveRoleIds : []);
+      const hasRole = interaction.member.roles.cache.some(r => allowedRoles.has(r.id));
+      if (!isStaff && !hasRole) {
+        return interaction.reply({ content: "❌ You don't have a role that can use /archive. An admin can allow roles in the dashboard.", flags: 64 });
+      }
+
+      const target = interaction.options.getChannel("channel") || interaction.channel;
+      if (!target?.isTextBased() || target.isDMBased()) {
+        return interaction.reply({ content: "❌ Pick a server text channel.", flags: 64 });
+      }
+
+      // The user must be able to read the channel themselves (no leaking private channels)
+      const need = [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.ReadMessageHistory];
+      if (!target.permissionsFor(interaction.member)?.has(need)) {
+        return interaction.reply({ content: "❌ You can't read that channel, so you can't archive it.", flags: 64 });
+      }
+      if (!target.permissionsFor(guild.members.me)?.has(need)) {
+        return interaction.reply({ content: "❌ I need View Channel + Read Message History in that channel.", flags: 64 });
+      }
+
+      if (archiveBusy.has(guild.id)) {
+        return interaction.reply({ content: "⏳ An archive is already running in this server. Wait for it to finish.", flags: 64 });
+      }
+      archiveBusy.add(guild.id);
+
+      try {
+        const maxMsgs = cfg.archiveMaxMessages || 5000;
+        const limit = Math.min(interaction.options.getInteger("limit") ?? maxMsgs, maxMsgs);
+        const format = interaction.options.getString("format") ?? cfg.archiveDefaultFormat ?? "txt";
+        await interaction.deferReply({ flags: 64 });
+
+        // Fetch newest -> oldest in batches of 100
+        const collected = [];
+        let before;
+        while (collected.length < limit) {
+          const want = Math.min(100, limit - collected.length);
+          const batch = await target.messages.fetch({ limit: want, ...(before ? { before } : {}) });
+          if (!batch.size) break;
+          collected.push(...batch.values());
+          before = batch.last().id;
+          if (batch.size < want) break;
+          if (collected.length % 1000 === 0) {
+            await interaction.editReply(`⏳ Fetched ${collected.length} messages…`).catch(() => {});
+          }
+        }
+
+        if (!collected.length) return interaction.editReply("❌ That channel has no messages to archive.");
+
+        collected.sort((a, b) => a.createdTimestamp - b.createdTimestamp);
+        const files = buildArchiveFiles(target, guild, collected, format, interaction.user.tag);
+
+        let where;
+        try {
+          where = await deliverArchive({ interaction, guild, cfg, files, channel: target, count: collected.length, format });
+        } catch (err) {
+          const dmClosed = err.code === 50007;
+          console.error("Archive delivery failed:", err);
+          return interaction.editReply(`❌ Couldn't store the archive: ${dmClosed ? "your DMs are closed." : err.message}`);
+        }
+
+        await interaction.editReply(
+          `✅ Archived **${collected.length}** messages from <#${target.id}> (${files.length} file${files.length > 1 ? "s" : ""}) — ${where}`
+        );
+        await sendLog(client, `📦 ${interaction.user.tag} archived ${collected.length} messages of #${target.name} in ${guild.name} → ${cfg.archiveDestination}`);
+      } finally {
+        archiveBusy.delete(guild.id);
+      }
     }
 
     // clear messages
