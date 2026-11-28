@@ -17,6 +17,7 @@ import {
   SlashCommandBuilder,
   PermissionFlagsBits,
   ChannelType,
+  OverwriteType,
   ActionRowBuilder,
   ButtonBuilder,
   ButtonStyle,
@@ -424,13 +425,13 @@ export function createVerification({
     const permissions = [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages,
       PermissionFlagsBits.ReadMessageHistory, PermissionFlagsBits.AttachFiles, PermissionFlagsBits.EmbedLinks];
     const overwrites = [
-      { id: guild.id, deny: [PermissionFlagsBits.ViewChannel] },
-      { id: client.user.id, allow: permissions },
-      { id: member.id, allow: permissions, deny: [PermissionFlagsBits.CreatePublicThreads, PermissionFlagsBits.CreatePrivateThreads] }
+      { id: guild.id, type: OverwriteType.Role, deny: [PermissionFlagsBits.ViewChannel] },
+      { id: client.user.id, type: OverwriteType.Member, allow: permissions },
+      { id: member.id, type: OverwriteType.Member, allow: permissions, deny: [PermissionFlagsBits.CreatePublicThreads, PermissionFlagsBits.CreatePrivateThreads] }
     ];
     if (cfg.verifyStaffRoleId && cfg.verifyStaffRoleId !== guild.id && cfg.verifyStaffRoleId !== cfg.verifyUnverifiedRoleId &&
         guild.roles.cache.has(cfg.verifyStaffRoleId)) {
-      overwrites.push({ id: cfg.verifyStaffRoleId, allow: permissions });
+      overwrites.push({ id: cfg.verifyStaffRoleId, type: OverwriteType.Role, allow: permissions });
     }
     const channel = await guild.channels.create({
       name: `verify-${member.id}`, type: ChannelType.GuildText, topic,
@@ -509,8 +510,11 @@ export function createVerification({
     const role = member.guild.roles.cache.get(cfg.verifyUnverifiedRoleId);
     if (role?.editable) await member.roles.add(role, "Joined — waiting for verification").catch(err => console.error("Verify: add role failed:", err.message));
 
-    await setQueue(member.guild.id, member.id, { state: "awaiting", joinedAt: new Date(member.joinedTimestamp || Date.now()) });
-    await openPrivateChannel(member, cfg).catch(err => console.error("Verify: private channel creation failed:", err.message));
+    await setQueue(member.guild.id, member.id, { state: "awaiting", joinedAt: new Date(member.joinedTimestamp || Date.now()) })
+      .catch(err => console.error("Verify: could not save join queue entry:", err.message));
+    await openPrivateChannel(member, cfg).catch(err => {
+      console.error(`Verify: automatic private channel creation failed in guild ${member.guild.id} for member ${member.id}:`, err.code || "", err.message);
+    });
     return true;
   }
 
@@ -1289,8 +1293,8 @@ export function createVerification({
         let cfg = await getGuildConfig(guild.id);
         if (!isOn(cfg)) continue;
         if (!cfg.verifyEnabledAt) {
-          await setGuildConfig(guild.id, { verifyEnabledAt: new Date() });
-          continue;
+          cfg = { ...cfg, verifyEnabledAt: new Date() };
+          await setGuildConfig(guild.id, { verifyEnabledAt: cfg.verifyEnabledAt });
         }
         const since = new Date(cfg.verifyEnabledAt).getTime();
         const members = await guild.members.fetch();
@@ -1298,16 +1302,18 @@ export function createVerification({
         for (const id of approved) approvedMembers.add(qKey(guild.id, id));
         let caught = 0;
         for (const m of members.values()) {
-          if (m.user.bot || isStaffMember(m) || !(m.joinedTimestamp > since) || (approved.has(m.id) && !queueCache.has(qKey(guild.id, m.id)))) continue;
-          if (cfg.verifyVerifiedRoleId && m.roles.cache.has(cfg.verifyVerifiedRoleId)) continue;
-          if (!cfg.verifyVerifiedRoleId && !m.roles.cache.has(cfg.verifyUnverifiedRoleId) && !queueCache.has(qKey(guild.id, m.id))) {
+          const queued = queueCache.has(qKey(guild.id, m.id));
+          if (m.user.bot || isStaffMember(m)) continue;
+          if (!queued && (!(m.joinedTimestamp > since) || approved.has(m.id))) continue;
+          if (!queued && cfg.verifyVerifiedRoleId && m.roles.cache.has(cfg.verifyVerifiedRoleId)) continue;
+          if (!cfg.verifyVerifiedRoleId && !m.roles.cache.has(cfg.verifyUnverifiedRoleId) && !queued) {
             // Without a Verified role we can't tell old-but-unrecorded members apart; only act on members that are clearly new
             if (Date.now() - m.joinedTimestamp > 7 * 86400000) continue;
           }
           if (!m.roles.cache.has(cfg.verifyUnverifiedRoleId)) {
             await m.roles.add(cfg.verifyUnverifiedRoleId, "Verification: joined while the bot was offline").catch(() => {});
           }
-          if (!queueCache.has(qKey(guild.id, m.id))) {
+          if (!queued) {
             await setQueue(guild.id, m.id, { state: "awaiting", joinedAt: new Date(m.joinedTimestamp) });
             caught++;
           }
