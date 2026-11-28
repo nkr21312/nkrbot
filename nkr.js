@@ -829,21 +829,28 @@ client.once("ready", async () => {
     // Every command is global now (leveling is switched on per server from the dashboard)
     const allCommands = commands.map(cmd => cmd.toJSON());
 
-    // Clear the old Group-Server-only copies so /level and /leaderboard don't show twice
-    if (GROUP_SERVER_ID) {
-      await rest.put(
-        Routes.applicationGuildCommands(client.user.id, GROUP_SERVER_ID),
-        { body: [] }
-      );
-    }
-
-    await rest.put(
+    const registered = await rest.put(
       Routes.applicationCommands(client.user.id),
       { body: allCommands }
     );
-    console.log("✅ Global commands registered!");
+    console.log(`Global commands registered: ${registered.map(command => "/" + command.name).join(", ")}`);
   } catch (err) {
     console.error("Failed to register commands:", err);
+  }
+
+  // Clear obsolete guild-only leveling commands after registering their global versions.
+  if (client.guilds.cache.has(GROUP_SERVER_ID)) {
+    try {
+      const route = Routes.applicationGuildCommands(client.user.id, GROUP_SERVER_ID);
+      const guildCommands = await rest.get(route);
+      for (const command of guildCommands) {
+        if (command.type === 1 && ["level", "leaderboard"].includes(command.name)) {
+          await rest.delete(Routes.applicationGuildCommand(client.user.id, GROUP_SERVER_ID, command.id));
+        }
+      }
+    } catch (err) {
+      console.error("Failed to clean up old guild leveling commands:", err);
+    }
   }
 
   // === Rotating status ===
