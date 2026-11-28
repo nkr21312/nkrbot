@@ -468,10 +468,10 @@ export function createVerification({
     }));
   }
 
-  async function archivePrivateChannel(guild, userId, cfg, reviewMessage) {
-    const channel = guild.channels.cache.find(ch => ch.type === ChannelType.GuildText && privateOwner(ch) === userId);
+  async function archivePrivateChannel(guild, userId, cfg, reviewMessage, { close, channelId } = {}) {
+    const channel = guild.channels.cache.find(ch => ch.type === ChannelType.GuildText && privateOwner(ch) === userId && (!channelId || ch.id === channelId));
     if (!channel) return;
-    await channel.permissionOverwrites.edit(userId, { ViewChannel: false, SendMessages: false });
+    if (close) await channel.permissionOverwrites.edit(userId, { ViewChannel: false, SendMessages: false });
     const review = await resolveReviewChannel(guild, cfg);
     if (!review) throw new Error("The staff review channel is unavailable.");
     for (const file of await transcriptFiles(channel)) {
@@ -482,7 +482,7 @@ export function createVerification({
       if (reviewMessage?.channelId === review.id) await reviewMessage.reply(payload);
       else await review.send(payload);
     }
-    await channel.delete("Verification conversation archived");
+    if (close) await channel.delete("Verification conversation archived");
   }
 
   // ---------- Join ----------
@@ -515,9 +515,6 @@ export function createVerification({
       ? await fetchMessage(rec.reviewChannelId, rec.reviewMessageId)
       : null;
     if (reviewMessage) await reviewMessage.edit({ embeds: [reviewEmbed(rec, reviewMessage.embeds[0]?.image?.url)], components: [] }).catch(() => {});
-    const cfg = await getGuildConfig(member.guild.id);
-    await archivePrivateChannel(member.guild, member.id, cfg, reviewMessage)
-      .catch(err => console.error("Verify: archive on leave failed:", err.message));
   }
 
   // ---------- New channel: lock it right away ----------
@@ -712,21 +709,17 @@ export function createVerification({
       attachment: shot.buf,
       name: screenshotFileName(rec, index, shot.name)
     }));
-    const [transcript, ...extraTranscriptFiles] = await transcriptFiles(message.channel);
     const firstShot = files.length ? `attachment://${files[0].name}` : null;
     const sent = await reviewCh.send({
       content: cfg.verifyStaffRoleId ? `<@&${cfg.verifyStaffRoleId}> new verification request` : undefined,
       embeds: [reviewEmbed(rec, firstShot)],
-      files: [...files, transcript, { attachment: Buffer.from(buildVerificationTxt(rec), "utf8"), name: txtFileName(rec) }],
+      files,
       components: [reviewButtons(rec)],
       allowedMentions: { roles: cfg.verifyStaffRoleId ? [cfg.verifyStaffRoleId] : [] }
     });
     rec.reviewChannelId = reviewCh.id;
     rec.reviewMessageId = sent.id;
     try {
-      for (const file of extraTranscriptFiles) {
-        await sent.reply({ files: [file], allowedMentions: { parse: [] } });
-      }
       await records.insertOne(rec);
     } catch (err) {
       await sent.delete().catch(cleanupErr => console.error("Verify: review post cleanup failed:", cleanupErr.message));
@@ -734,7 +727,6 @@ export function createVerification({
     }
     await setQueue(guild.id, user.id, { state: "submitted" })
       .catch(err => console.error("Verify: queue update failed:", err.message));
-    await saveToDisk(rec).catch(err => console.error("Verify: disk save failed:", err.message));
     return rec;
   }
 
@@ -829,10 +821,6 @@ export function createVerification({
       await member.setNickname(String(rec.fields[nameField]).slice(0, 32), "Verified — nickname from Full Name").catch(e => problems.push(`nickname: ${e.message}`));
     }
 
-    const reviewMessage = rec.reviewMessageId ? await fetchMessage(rec.reviewChannelId, rec.reviewMessageId) : null;
-    await archivePrivateChannel(guild, member.id, cfg, reviewMessage)
-      .catch(err => problems.push(`conversation archive: ${err.message}`));
-
     const q = await dropQueue(guild.id, member.id);
     if (q?.joinMessageId) guild.channels.cache.get(cfg.verifyChannelId)?.messages?.delete(q.joinMessageId).catch(() => {});
 
@@ -859,11 +847,13 @@ export function createVerification({
     if (!msg) return;
     const img = msg.embeds?.[0]?.image?.url || null;
     await msg.edit({ embeds: [reviewEmbed(rec, img)], components: [] }).catch(() => {});
-    await msg.reply({
-      content: `${rec.status === "approved" ? "✅" : "✖️"} **${recordCode(rec)}** ${STATUS_LABEL[rec.status]} by <@${rec.reviewedById}>${rec.reviewReason ? ` — ${rec.reviewReason}` : ""}. Updated record:`,
-      files: [{ attachment: Buffer.from(buildVerificationTxt(rec), "utf8"), name: txtFileName(rec) }],
-      allowedMentions: { parse: [] }
-    }).catch(() => {});
+    if (!rec.conversationChannelId) {
+      await msg.reply({
+        files: [{ attachment: Buffer.from(buildVerificationTxt(rec), "utf8"), name: txtFileName(rec) }],
+        allowedMentions: { parse: [] }
+      }).catch(() => {});
+    }
+    return msg;
   }
 
   async function decide(interaction, rec, action, reason, extraRole) {
@@ -885,6 +875,7 @@ export function createVerification({
 
     const member = await guild.members.fetch(updated.userId).catch(() => null);
     let resultText = "";
+    let closeConversation = action === "approve";
 
     if (action === "approve") {
       if (!member) {
@@ -903,6 +894,7 @@ export function createVerification({
         await sendModActionDM(client, guild, updated.userId, "Kicked: verification rejected", why);
         const kicked = member.kickable ? await member.kick(`Verification rejected by ${interaction.user.tag}: ${why}`).then(() => true).catch(() => false) : false;
         if (kicked) {
+          closeConversation = true;
           await sendPublicModMessage(client, guild.id, "Verification rejected + kicked", member.user, interaction.user, why, { color: 0x992D22 });
           resultText = `👢 Rejected and kicked <@${updated.userId}>.`;
         } else {
@@ -922,7 +914,16 @@ export function createVerification({
       await sendLog(client, `🛂 ${interaction.user.tag} ${status} ${updated.username} (${recordCode(updated)}) in ${guild.name}`);
     }
 
-    await updateReviewMessage(updated, interaction.message?.id === updated.reviewMessageId ? interaction.message : null);
+    const reviewMessage = await updateReviewMessage(updated, interaction.message?.id === updated.reviewMessageId ? interaction.message : null);
+    if (updated.conversationChannelId) {
+      await archivePrivateChannel(guild, updated.userId, cfg, reviewMessage, {
+        close: closeConversation,
+        channelId: updated.conversationChannelId
+      }).catch(err => {
+        console.error("Verify: conversation archive failed:", err.message);
+        resultText += "\n⚠️ The transcript could not be posted. The private channel was kept.";
+      });
+    }
     await saveToDisk(updated).catch(() => {});
     return interaction.editReply({ content: resultText, allowedMentions: { parse: [] } });
   }
@@ -1167,6 +1168,9 @@ export function createVerification({
       const { given, problems } = await finishApproval(guild, member, cfg, rec, interaction.user);
       rec.rolesGiven = given;
       await records.insertOne(rec);
+      await archivePrivateChannel(guild, user.id, cfg, null, { close: true })
+        .catch(err => problems.push(`conversation archive: ${err.message}`));
+      await saveToDisk(rec).catch(err => console.error("Verify: disk save failed:", err.message));
       return interaction.editReply(`✅ ${user} is verified (${recordCode(rec)}).${given.length ? ` Gave ${given.join(", ")}.` : ""}${problems.length ? `\n⚠️ ${problems.join("; ")}` : ""}`);
     }
 
