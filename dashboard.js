@@ -152,23 +152,21 @@ export const SETTINGS_SCHEMA = [
   },
   {
     title: "🛂 Member verification",
-    help: "New members get the Unverified role and can ONLY see the verification channel (the bot hides every other channel from that role, also new ones). " +
-      "If an unverified member still posts anywhere else, the message is deleted. They post the format + a screenshot; staff approve or reject it with buttons in the review channel. " +
-      "Every submission is saved as a readable .txt with the screenshot (download below in \"Verification records\"). Existing members are not affected. " +
-      "The bot needs Manage Roles + Manage Channels, and its role must be ABOVE the Unverified / Verified roles. Message placeholders: {user}, {username}, {server}, {count}, {format}.",
+    help: "Each new member gets a private verification channel. Screenshots and conversation transcripts are attached in the staff review channel. " +
+      "The bot needs Manage Roles and Manage Channels, and its role must be above the roles it assigns.",
     fields: [
       { key: "verifyEnabled", type: "bool", def: false, label: "Verification enabled" },
-      { key: "verifyChannelId", type: "channel", def: null, label: "Pending-verification channel", help: "The only channel unverified members can see. Submissions go here." },
+      { key: "verifyChannelId", type: "channel", def: null, label: "Pending-verification channel", help: "Shared entry channel. The bot opens a private channel for each applicant." },
       { key: "verifyUnverifiedRoleId", type: "role", def: null, label: "Unverified role (given on join)", help: "Create an empty role for this, e.g. \"Unverified\". Don't use @everyone." },
       { key: "verifyVerifiedRoleId", type: "role", def: null, label: "Verified role (given when approved)", help: "Optional but recommended. The auto-role from Welcome & leave is also given on approval (not on join) while verification is on." },
-      { key: "verifyReviewChannelId", type: "channel", def: null, label: "Staff review channel", help: "Private staff channel. Each submission is posted here with the screenshot, the .txt record and Approve / Reject / Kick buttons. Empty = mod-log channel." },
-      { key: "verifyStaffRoleId", type: "role", def: null, label: "Verification staff role (optional)", help: "Members with this role can approve / reject (and get pinged for new requests). Members with Manage Roles always can." },
+      { key: "verifyReviewChannelId", type: "channel", def: null, label: "Staff review channel", help: "Private staff channel. Each submission is posted here with the screenshots, conversation transcript and review buttons." },
+      { key: "verifyStaffRoleId", type: "role", def: null, label: "Verification staff role (optional)", help: "Members with this role can join private verification conversations and approve or reject applicants." },
       { key: "verifyFields", type: "textarea", def: VERIFY_FIELDS_DEFAULT, maxLen: 500, label: "Fields members must fill in", help: "One per line. Extra spellings the bot should accept go after a | (e.g. \"Invited by | Inviter\")." },
       { key: "verifyRequireScreenshot", type: "bool", def: true, label: "Screenshot is required" },
-      { key: "verifyJoinMessage", type: "textarea", def: VERIFY_JOIN_DEFAULT, maxLen: 1500, label: "Message in the verification channel when someone joins", help: "{format} becomes the fields list. You can add links, e.g. to your important-notice channel." },
+      { key: "verifyJoinMessage", type: "textarea", def: VERIFY_JOIN_DEFAULT, maxLen: 1500, label: "Welcome message in the private verification channel", help: "{format} becomes the fields list. You can add links, e.g. to your important-notice channel." },
       { key: "verifyReadOnlyChannels", type: "textarea", def: "", maxLen: 500, label: "Channels unverified members may READ (IDs)", help: "E.g. your rules / important-notice channel. They can read but not type there. Separate IDs with commas or new lines." },
       { key: "verifyAutoLock", type: "bool", def: true, label: "Automatically hide all other channels from the Unverified role", help: "Re-applied when you save, and on new channels. Run /verification lock to re-apply by hand." },
-      { key: "verifyDeleteSubmissions", type: "bool", def: true, label: "Delete submissions from the verification channel after saving them", help: "Keeps other new members from seeing someone's details and screenshot. Everything is saved first." },
+      { key: "verifyDeleteSubmissions", type: "bool", def: true, label: "Delete messages sent in the shared verification entry channel", help: "Applicants should submit their details in their private channel." },
       { key: "verifySetNickname", type: "bool", def: false, label: "Set the member's nickname to their Full Name when approved" },
       { key: "verifyWelcomeAfterApproval", type: "bool", def: false, label: "Send the normal welcome message after approval instead of on join" },
       { key: "verifyKickAfterHours", type: "int", min: 0, max: 720, def: 0, label: "Kick members who don't submit within N hours (0 = never)", help: "Only members who never sent a submission. They get a DM and can rejoin." }

@@ -875,7 +875,7 @@ client.once("ready", async () => {
 // === Interaction handler ===
 client.on("interactionCreate", interaction => {
   // Buttons / modals of the verification system and the AI approval DMs
-  if (interaction.isButton() || interaction.isModalSubmit()) {
+  if (interaction.isButton() || interaction.isModalSubmit() || interaction.isRoleSelectMenu()) {
     const id = interaction.customId || "";
     const handler = id.startsWith("vf:") ? verification : id.startsWith("ai:") ? aiApproval : null;
     if (!handler) return; // other buttons (e.g. /clearlogs confirm) are handled by their own collectors
@@ -1799,6 +1799,8 @@ const MAX_FORWARD_BYTES = 10 * 1024 * 1024; // safe for every server boost level
 
 function getMsgLogChannel(guild, cfg, sourceChannelId) {
   if (!cfg.msgLogEnabled || !cfg.msgLogChannelId) return null;
+  if (sourceChannelId === cfg.verifyReviewChannelId || sourceChannelId === cfg.verifyChannelId ||
+      verification.isPrivateChannel(guild?.channels?.cache?.get(sourceChannelId))) return null;
   if (sourceChannelId === cfg.msgLogChannelId) return null; // never log the log channel (would loop)
   if (idList(cfg.msgLogIgnoredChannels).has(sourceChannelId)) return null;
   const ch = guild?.channels?.cache?.get(cfg.msgLogChannelId);
