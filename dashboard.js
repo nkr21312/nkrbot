@@ -11,6 +11,9 @@ import rateLimit from "express-rate-limit";
 import crypto from "node:crypto";
 import { ChannelType } from "discord.js";
 import { ObjectId, GridFSBucket } from "mongodb";
+import {
+  VERIFY_FIELDS_DEFAULT, VERIFY_JOIN_DEFAULT, buildVerificationTxt, buildCombinedTxt, txtFileName, recordCode
+} from "./verification.js";
 
 const BCRYPT_COST = 12;
 const MAX_FAILED_LOGINS = 5;
@@ -148,6 +151,30 @@ export const SETTINGS_SCHEMA = [
     ]
   },
   {
+    title: "🛂 Member verification",
+    help: "New members get the Unverified role and can ONLY see the verification channel (the bot hides every other channel from that role, also new ones). " +
+      "If an unverified member still posts anywhere else, the message is deleted. They post the format + a screenshot; staff approve or reject it with buttons in the review channel. " +
+      "Every submission is saved as a readable .txt with the screenshot (download below in \"Verification records\"). Existing members are not affected. " +
+      "The bot needs Manage Roles + Manage Channels, and its role must be ABOVE the Unverified / Verified roles. Message placeholders: {user}, {username}, {server}, {count}, {format}.",
+    fields: [
+      { key: "verifyEnabled", type: "bool", def: false, label: "Verification enabled" },
+      { key: "verifyChannelId", type: "channel", def: null, label: "Pending-verification channel", help: "The only channel unverified members can see. Submissions go here." },
+      { key: "verifyUnverifiedRoleId", type: "role", def: null, label: "Unverified role (given on join)", help: "Create an empty role for this, e.g. \"Unverified\". Don't use @everyone." },
+      { key: "verifyVerifiedRoleId", type: "role", def: null, label: "Verified role (given when approved)", help: "Optional but recommended. The auto-role from Welcome & leave is also given on approval (not on join) while verification is on." },
+      { key: "verifyReviewChannelId", type: "channel", def: null, label: "Staff review channel", help: "Private staff channel. Each submission is posted here with the screenshot, the .txt record and Approve / Reject / Kick buttons. Empty = mod-log channel." },
+      { key: "verifyStaffRoleId", type: "role", def: null, label: "Verification staff role (optional)", help: "Members with this role can approve / reject (and get pinged for new requests). Members with Manage Roles always can." },
+      { key: "verifyFields", type: "textarea", def: VERIFY_FIELDS_DEFAULT, maxLen: 500, label: "Fields members must fill in", help: "One per line. Extra spellings the bot should accept go after a | (e.g. \"Invited by | Inviter\")." },
+      { key: "verifyRequireScreenshot", type: "bool", def: true, label: "Screenshot is required" },
+      { key: "verifyJoinMessage", type: "textarea", def: VERIFY_JOIN_DEFAULT, maxLen: 1500, label: "Message in the verification channel when someone joins", help: "{format} becomes the fields list. You can add links, e.g. to your important-notice channel." },
+      { key: "verifyReadOnlyChannels", type: "textarea", def: "", maxLen: 500, label: "Channels unverified members may READ (IDs)", help: "E.g. your rules / important-notice channel. They can read but not type there. Separate IDs with commas or new lines." },
+      { key: "verifyAutoLock", type: "bool", def: true, label: "Automatically hide all other channels from the Unverified role", help: "Re-applied when you save, and on new channels. Run /verification lock to re-apply by hand." },
+      { key: "verifyDeleteSubmissions", type: "bool", def: true, label: "Delete submissions from the verification channel after saving them", help: "Keeps other new members from seeing someone's details and screenshot. Everything is saved first." },
+      { key: "verifySetNickname", type: "bool", def: false, label: "Set the member's nickname to their Full Name when approved" },
+      { key: "verifyWelcomeAfterApproval", type: "bool", def: false, label: "Send the normal welcome message after approval instead of on join" },
+      { key: "verifyKickAfterHours", type: "int", min: 0, max: 720, def: 0, label: "Kick members who don't submit within N hours (0 = never)", help: "Only members who never sent a submission. They get a DM and can rejoin." }
+    ]
+  },
+  {
     title: "🚫 Auto-moderation",
     help: "Messages are deleted automatically. Members with Manage Messages or Administrator are exempt. The bot needs Manage Messages.",
     fields: [
@@ -172,7 +199,8 @@ export const SETTINGS_SCHEMA = [
   },
   {
     title: "🤖 AI",
-    help: "Server staff (Manage Server permission) are never rate-limited or blocked by the allow-list. Limits reset if the bot restarts, except the daily server cap.",
+    help: "Owner approval is ON for every server: only the bot owner gets AI answers straight away. Everyone else's request is sent to the owner's DMs to approve once, always allow, deny or block (manage with /aiaccess). " +
+      "The settings below still apply on top of that. Server staff (Manage Server permission) are never rate-limited or blocked by the allow-list. Limits reset if the bot restarts, except the daily server cap.",
     fields: [
       { key: "aiEnabled", type: "bool", def: true, label: "AI replies enabled (! prefix, mentions, /ask)" },
       { key: "aiChannelId", type: "channel", def: null, label: "Only reply in this channel", help: "Leave empty to allow AI in every channel. DMs always work." },
@@ -400,6 +428,9 @@ export function createDashboard({ client, db, mongoClient, getGuildConfig, setGu
   const warnings = db.collection("warnings");
   const archiveFiles = db.collection("archives.files");               // GridFS file records written by /archive
   const archiveBucket = new GridFSBucket(db, { bucketName: "archives" });
+  const verifyRecords = db.collection("verifications");                 // written by the verification system
+  const verifyFiles = db.collection("verifications.files");
+  const verifyBucket = new GridFSBucket(db, { bucketName: "verifications" });
 
   archiveFiles.createIndex({ "metadata.guildId": 1, uploadDate: -1 }).catch(console.error);
   users.createIndex({ username: 1 }, { unique: true }).catch(console.error);
@@ -662,9 +693,26 @@ export function createDashboard({ client, db, mongoClient, getGuildConfig, setGu
         }).join("")
       : `<tr><td colspan="5" class="muted">No saved archives. Set the archive storage to "Dashboard" and run /archive in Discord.</td></tr>`;
 
+    // Verification submissions (newest 50)
+    const vrecs = await verifyRecords.find({ guildId: guild.id }).sort({ submittedAt: -1 }).limit(50).toArray();
+    const vTotal = vrecs.length ? await verifyRecords.countDocuments({ guildId: guild.id }) : 0;
+    const vBase = `/dashboard/guild/${esc(guild.id)}/verify`;
+    const vRows = vrecs.length
+      ? vrecs.map(r => {
+          const details = Object.entries(r.fields || {}).map(([k, v]) => `<b>${esc(k)}:</b> ${esc(String(v).slice(0, 60))}`).join("<br>") || `<span class="muted">${esc(r.rawText || "")}</span>`;
+          const legacyShots = (r.screenshots || []).filter(s => s.fileId).map((s, i) => `<a href="${vBase}/file/${esc(String(s.fileId))}" target="_blank" rel="noopener">Screenshot${r.screenshots.length > 1 ? " " + (i + 1) : ""}</a>`).join(" · ");
+          const reviewLink = r.reviewChannelId && r.reviewMessageId
+            ? `<a href="https://discord.com/channels/${esc(r.guildId)}/${esc(r.reviewChannelId)}/${esc(r.reviewMessageId)}" target="_blank" rel="noopener">Discord review message</a>`
+            : "";
+          const shots = [reviewLink, legacyShots].filter(Boolean).join(" · ");
+          return `<tr><td class="muted">${esc(recordCode(r))}</td><td>@${esc(r.username)}<div class="muted">${esc(r.userId)}</div></td><td>${details}</td><td>${esc(r.status)}${r.reviewedByTag ? `<div class="muted">by ${esc(r.reviewedByTag)}</div>` : ""}</td><td class="muted">${esc(new Date(r.submittedAt).toISOString().replace("T", " ").slice(0, 16))}</td><td style="white-space:nowrap"><a href="${vBase}/${esc(r._id.toString())}.txt">.txt</a>${shots ? "<br>" + shots : ""}</td></tr>`;
+        }).join("")
+      : `<tr><td colspan="6" class="muted">No submissions yet. Turn on Member verification above, or run /verification setup in Discord.</td></tr>`;
+
     render(req, res, guild.name, `
 <div class="card"><h2>${esc(guild.name)}</h2><p class="muted">${guild.memberCount} members · ${warnCount} warnings stored</p></div>
 <form method="post" action="/dashboard/guild/${esc(guild.id)}/settings">${csrfInput(req.session.csrf)}${sections}<button class="save" type="submit">Save all settings</button></form>
+<div class="card" style="margin-top:18px"><h2>🛂 Verification records</h2><p class="muted">Newest 50 of ${vTotal}. Each record downloads as a readable .txt; screenshots are stored in the database so they never expire. ${vTotal ? `<a href="${vBase}-all.txt">Download all records (.txt)</a>` : ""}</p><table><tr><th>ID</th><th>Member</th><th>Details</th><th>Status</th><th>Submitted (UTC)</th><th>Files</th></tr>${vRows}</table></div>
 <div class="card" style="margin-top:18px"><h2>📦 Saved archives</h2><p class="muted">Channel archives stored in the database (newest 50). Download them before deleting.</p><table><tr><th>File</th><th>Size</th><th>Created (UTC)</th><th></th><th></th></tr>${archiveRows}</table></div>
 <div class="card" style="margin-top:18px"><h2>Recent mod actions</h2><table><tr><th>ID</th><th>Action</th><th>User</th><th>Moderator</th><th>Reason</th><th>When (UTC)</th></tr>${rows}</table></div>
 <div class="card"><h2>Unlink</h2><p class="muted">Removes this server from your web account. Run /dashboard in Discord to link again.</p>
@@ -698,6 +746,41 @@ export function createDashboard({ client, db, mongoClient, getGuildConfig, setGu
     const file = fid ? await archiveFiles.findOne({ _id: fid, "metadata.guildId": req.guild.id }) : null;
     if (file) await archiveBucket.delete(fid).catch(err => console.error("archive delete failed:", err.message));
     res.redirect(`/dashboard/guild/${req.guild.id}?archdel=1`);
+  });
+
+  // ---------- Verification records (txt + screenshots) ----------
+  const notFound = (req, res) =>
+    render(req, res, "Not found", `<div class="card"><h2>Not found</h2><p><a href="/dashboard/guild/${esc(req.guild.id)}">Back</a></p></div>`, null, 404);
+  const sendTxt = (res, name, body) => {
+    res.setHeader("Content-Type", "text/plain; charset=utf-8");
+    res.setHeader("Content-Disposition", `attachment; filename="${String(name).replace(/[^\w.\-]/g, "_")}"`);
+    res.setHeader("Cache-Control", "private, no-store");
+    res.send("﻿" + body); // BOM so Windows Notepad shows emoji / non-English names correctly
+  };
+
+  router.get("/guild/:id/verify-all.txt", requireAuth, requireGuild, async (req, res) => {
+    const all = await verifyRecords.find({ guildId: req.guild.id }).sort({ seq: 1 }).limit(20000).toArray();
+    sendTxt(res, `verifications-${req.guild.id}-${new Date().toISOString().slice(0, 10)}.txt`, buildCombinedTxt(all, req.guild.name));
+  });
+
+  router.get("/guild/:id/verify/file/:fileId", requireAuth, requireGuild, async (req, res) => {
+    const fid = parseFileId(req.params.fileId);
+    // guildId filter: one server's screenshots can never be opened through another server's URL
+    const file = fid ? await verifyFiles.findOne({ _id: fid, "metadata.guildId": req.guild.id }) : null;
+    if (!file) return notFound(req, res);
+    const type = /^image\/(png|jpeg|webp|gif|bmp)$/.test(file.contentType || "") ? file.contentType : "application/octet-stream";
+    res.setHeader("Content-Type", type);
+    res.setHeader("Content-Disposition", `inline; filename="${String(file.filename).replace(/[^\w.\-]/g, "_")}"`);
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Cache-Control", "private, no-store");
+    verifyBucket.openDownloadStream(fid).on("error", () => res.end()).pipe(res);
+  });
+
+  router.get("/guild/:id/verify/:recId.txt", requireAuth, requireGuild, async (req, res) => {
+    const rid = parseFileId(req.params.recId);
+    const rec = rid ? await verifyRecords.findOne({ _id: rid, guildId: req.guild.id }) : null;
+    if (!rec) return notFound(req, res);
+    sendTxt(res, txtFileName(rec), buildVerificationTxt(rec));
   });
 
   router.post("/guild/:id/unlink", requireAuth, requireGuild, verifyCsrf, async (req, res) => {

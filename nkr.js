@@ -24,6 +24,8 @@ import fetch from "node-fetch";
 import express from "express";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createDashboard, createLinkCode, SETTINGS_DEFAULTS } from "./dashboard.js";
+import { createVerification, verificationCommand } from "./verification.js";
+import { createAiApproval, aiAccessCommand } from "./ai-approval.js";
 
 // === Config / tokens ===
 const DISCORD_BOT_TOKEN = process.env.DISCORD_BOT_TOKEN;
@@ -39,6 +41,11 @@ const NKR_SERVER_ID = "1255904591875280997";
 const GROUP_SERVER_ID = "1155780893311520788";
 const GROUP_LEVEL_UP_CHANNEL_ID = process.env.LEVEL_UP_CHANNEL_ID; // for level-up announcements
 const GROUP_AI_CHANNEL_ID = "1169991875709636628"; // ONLY channel where AI works in Group server
+
+// ===== AI OWNER APPROVAL =====
+// Only the owner gets AI answers directly. Everyone else's request is sent to the owner's DMs to approve.
+const BOT_OWNER_ID = process.env.BOT_OWNER_ID || "1042689531142492260";
+const AI_REQUIRE_APPROVAL = process.env.AI_REQUIRE_APPROVAL !== "false"; // set to "false" to let everyone use the AI again
 
 if (!DISCORD_BOT_TOKEN) {
   console.error("Missing DISCORD_BOT_TOKEN in environment. Exiting.");
@@ -419,8 +426,15 @@ app.get("/", (req, res) => res.send("🧠 NKR.bot is alive!"));
 
 app.use(
   "/dashboard",
-  createDashboard({ client, db, mongoClient, getGuildConfig, setGuildConfig, getCommandNames: () => commands.map(c => c.name) })
+  createDashboard({ client, db, mongoClient, getGuildConfig, setGuildConfig: setGuildConfigFromDashboard, getCommandNames: () => commands.map(c => c.name) })
 );
+
+// Dashboard saves go through here so the verification channel lock is re-applied when its settings change
+async function setGuildConfigFromDashboard(guildId, patch) {
+  const before = await getGuildConfig(guildId);
+  await setGuildConfig(guildId, patch);
+  verification.onConfigSaved(guildId, before, await getGuildConfig(guildId)).catch(err => console.error("Verification config hook failed:", err.message));
+}
 
 app.listen(process.env.PORT || 3000, () =>
   console.log("🌐 Web server running (keep-alive + /dashboard)")
@@ -639,8 +653,18 @@ function extractUserText(message) {
   return text.length ? text : "Say hello!";
 }
 
+// === New-member verification + AI owner approval ===
+const verification = createVerification({
+  client, db, getGuildConfig, setGuildConfig, sendLog, sendPublicModMessage, sendModActionDM, formatTemplate
+});
+const aiApproval = createAiApproval({
+  client, db, ownerId: BOT_OWNER_ID, enabled: AI_REQUIRE_APPROVAL, callGroq, getGuildConfig, sendLog
+});
+
 // === Slash commands list ===
 const commands = [
+  verificationCommand,
+  aiAccessCommand,
   // AI command (global)
   new SlashCommandBuilder()
     .setName("ask")
@@ -836,10 +860,31 @@ client.once("ready", async () => {
   }, 15000);
 
   await sendLog(client, `✅ NKR.bot is online as ${client.user.tag}`);
+
+  // Verification: load the queue + catch members who joined while the bot was offline
+  verification.onReady().catch(err => console.error("Verification startup failed:", err));
 });
 
 // === Interaction handler ===
 client.on("interactionCreate", interaction => {
+  // Buttons / modals of the verification system and the AI approval DMs
+  if (interaction.isButton() || interaction.isModalSubmit()) {
+    const id = interaction.customId || "";
+    const handler = id.startsWith("vf:") ? verification : id.startsWith("ai:") ? aiApproval : null;
+    if (!handler) return; // other buttons (e.g. /clearlogs confirm) are handled by their own collectors
+    actionContext.run({ pending: null }, async () => {
+      try {
+        await handler.handleComponent(interaction);
+      } catch (err) {
+        console.error("Component error:", err);
+        const msg = { content: "⚠️ Something went wrong.", flags: 64 };
+        if (interaction.deferred || interaction.replied) await interaction.followUp(msg).catch(() => {});
+        else await interaction.reply(msg).catch(() => {});
+        await sendLog(client, `⚠️ Button error (${id.split(":")[0]}): ${err.message}`);
+      }
+    });
+    return;
+  }
   if (!interaction.isChatInputCommand()) return;
   actionContext.run({ pending: null }, () => handleInteraction(interaction));
 });
@@ -871,12 +916,30 @@ async function handleInteraction(interaction) {
       }
 
       const question = interaction.options.getString("question");
+
+      // Owner approval: anyone except the owner (and users the owner always allows) waits for a yes in the owner's DMs
+      const gate = await aiApproval.gate({
+        user: interaction.user,
+        guild: interaction.guild,
+        channel: interaction.channel,
+        message: null,
+        text: question,
+        source: interaction.guild ? "slash" : "dm"
+      });
+      if (!gate.allow) {
+        return interaction.reply({ content: gate.notice || "❌ You can't use the AI.", flags: 64 });
+      }
+
       await interaction.deferReply();
 
       const reply = await callGroq(interaction.user.id, question, aiPrompt, aiTokens);
       await interaction.editReply(reply.slice(0, 2000));
       await sendLog(client, `💬 /ask by ${interaction.user.tag}: ${question}`);
     }
+
+    // ===== NEW: member verification + AI access =====
+    if (cmd === "verification") return verification.handleCommand(interaction);
+    if (cmd === "aiaccess") return aiApproval.handleCommand(interaction);
 
     // help
     if (cmd === "help") {
@@ -887,7 +950,9 @@ async function handleInteraction(interaction) {
             "**/ask** • Ask the AI\n**/donate** • Support\n**/level** • Check your level (Group Server)\n**/leaderboard** • See top users (Group Server)\n" +
             "**/setmodlog** • Set this server's mod-log channel (Manage Server)\n**/dashboard** • Get a code to link this server to the web dashboard (Manage Server)\n\n" +
             "**Moderation:** /kick /ban /softban /unban /mute /unmute /warn /warnings /userlogs /clearlogs /editreason /clear\n" +
-            "**/archive** • Save a channel's chat to files (allowed roles and storage are set in the dashboard)",
+            "**/archive** • Save a channel's chat to files (allowed roles and storage are set in the dashboard)\n" +
+            "**/verification** • New-member verification: setup, lock, status, post, lookup, export, approve, unverify (staff)\n" +
+            "**/aiaccess** • Bot owner: choose who may use the AI. Everyone else's AI requests need the owner's approval.",
           color: 0x5865f2
         }],
         flags: 64
@@ -1876,6 +1941,9 @@ client.on("messageCreate", async message => {
     // ===== MESSAGE LOGGING (before auto-mod so removed messages + attachments are still captured) =====
     if (cfg && cfg.msgLogEnabled) await logMessage(message, cfg);
 
+    // ===== VERIFICATION (unverified members: submissions in the verify channel, everything else deleted) =====
+    if (cfg && !message.author.bot && (await verification.onMessage(message, cfg))) return;
+
     // ===== AUTO-MOD =====
     if (cfg && !message.author.bot) {
       if (await actionContext.run({ pending: null }, () => runAutomod(message, cfg))) return;
@@ -1909,6 +1977,20 @@ client.on("messageCreate", async message => {
 
     const text = extractUserText(message);
 
+    // Owner approval: only the owner (and users the owner always allows) get an answer straight away
+    const gate = await aiApproval.gate({
+      user: message.author,
+      guild: message.guild,
+      channel: message.channel,
+      message,
+      text,
+      source: message.guild ? "message" : "dm"
+    });
+    if (!gate.allow) {
+      if (gate.notice) await message.reply(gate.notice).catch(() => {});
+      return;
+    }
+
     await message.channel.sendTyping();
     const reply = await callGroq(message.author.id, text, cfg?.aiPersonality, cfg?.aiMaxTokens);
     await sendLog(client, `💭 ${message.author.tag}: ${text}`);
@@ -1936,14 +2018,22 @@ client.on("guildMemberAdd", async member => {
   try {
     const cfg = await getGuildConfig(member.guild.id);
 
-    if (cfg.autoRoleId) {
+    // Verification: Unverified role + instructions in the verification channel
+    const verifying = await verification.onMemberAdd(member, cfg).catch(err => {
+      console.error("Verification join failed:", err);
+      return false;
+    });
+
+    // While verification is on, the auto-role is given when the member is APPROVED (so it can't open channels early)
+    if (cfg.autoRoleId && !verifying) {
       const role = member.guild.roles.cache.get(cfg.autoRoleId);
       if (role && role.editable) {
         await member.roles.add(role, "Auto-role").catch(err => console.error("Auto-role failed:", err.message));
       }
     }
 
-    if (cfg.welcomeEnabled && cfg.welcomeChannelId && !member.user.bot) {
+    const welcomeLater = verifying && cfg.verifyWelcomeAfterApproval;
+    if (cfg.welcomeEnabled && cfg.welcomeChannelId && !member.user.bot && !welcomeLater) {
       const channel = member.guild.channels.cache.get(cfg.welcomeChannelId);
       if (channel?.isTextBased()) {
         await channel.send({ content: formatTemplate(cfg.welcomeMessage, member), allowedMentions: { users: [member.id] } });
@@ -1955,6 +2045,7 @@ client.on("guildMemberAdd", async member => {
 });
 
 client.on("guildMemberRemove", async member => {
+  verification.onMemberRemove(member).catch(err => console.error("Verification leave cleanup failed:", err.message));
   try {
     const cfg = await getGuildConfig(member.guild.id);
     if (!cfg.leaveEnabled || !cfg.leaveChannelId || member.user?.bot) return;
@@ -1965,6 +2056,11 @@ client.on("guildMemberRemove", async member => {
   } catch (err) {
     console.error("guildMemberRemove error:", err);
   }
+});
+
+// New channels are hidden from the Unverified role straight away
+client.on("channelCreate", channel => {
+  verification.onChannelCreate(channel).catch(err => console.error("Verification channelCreate failed:", err.message));
 });
 
 // === Start bot ===
