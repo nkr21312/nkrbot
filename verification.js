@@ -229,6 +229,13 @@ export function buildCombinedTxt(records, guildName) {
 // ============================================================
 // Slash command definition (exported so nkr.js can register it)
 // ============================================================
+export const verifyCommand = new SlashCommandBuilder()
+  .setName("verify")
+  .setDescription("Open a private verification channel for a server member")
+  .setDMPermission(false)
+  .setDefaultMemberPermissions(PermissionFlagsBits.ManageRoles)
+  .addUserOption(o => o.setName("account").setDescription("Member to send to verification").setRequired(true));
+
 export const verificationCommand = new SlashCommandBuilder()
   .setName("verification")
   .setDescription("New-member verification system")
@@ -431,7 +438,17 @@ export function createVerification({
       permissionOverwrites: overwrites, reason: "Private member verification"
     });
     try {
-      await channel.send({ content: joinText(cfg, member), allowedMentions: { users: [member.id] } });
+      await channel.send({
+        content: `<@${member.id}>`,
+        embeds: [{
+          color: 0x5865F2,
+          title: "Private verification",
+          description: joinText(cfg, member),
+          footer: { text: "Only you and the verification team can see this conversation." }
+        }],
+        components: [reviewButtons("channel")],
+        allowedMentions: { users: [member.id] }
+      });
     } catch (err) {
       await channel.delete("Verification instructions could not be posted").catch(console.error);
       throw err;
@@ -714,7 +731,7 @@ export function createVerification({
       content: cfg.verifyStaffRoleId ? `<@&${cfg.verifyStaffRoleId}> new verification request` : undefined,
       embeds: [reviewEmbed(rec, firstShot)],
       files,
-      components: [reviewButtons(rec)],
+      components: [reviewButtons(rec._id.toString())],
       allowedMentions: { roles: cfg.verifyStaffRoleId ? [cfg.verifyStaffRoleId] : [] }
     });
     rec.reviewChannelId = reviewCh.id;
@@ -778,8 +795,7 @@ export function createVerification({
     };
   }
 
-  function reviewButtons(rec) {
-    const id = rec._id.toString();
+  function reviewButtons(id) {
     return new ActionRowBuilder().addComponents(
       new ButtonBuilder().setCustomId(`vf:approve:${id}`).setLabel("Approve").setEmoji("✅").setStyle(ButtonStyle.Success),
       new ButtonBuilder().setCustomId(`vf:reject:${id}`).setLabel("Reject").setEmoji("✖️").setStyle(ButtonStyle.Danger),
@@ -930,20 +946,55 @@ export function createVerification({
 
   // Buttons + reject-reason modal. Returns true when handled.
   async function handleComponent(interaction) {
-    const [, action, id] = interaction.customId.split(":");
+    const [, action, target] = interaction.customId.split(":");
     if (!interaction.guild) return false;
     const cfg = await getGuildConfig(interaction.guild.id);
+    if (action === "open" && interaction.isButton()) {
+      if (!isOn(cfg) || interaction.channelId !== cfg.verifyChannelId) {
+        await interaction.reply({ content: "This verification panel is no longer active.", flags: 64 });
+        return true;
+      }
+      if (!isUnverified(interaction.member, cfg)) {
+        await interaction.reply({ content: "You do not have a pending verification.", flags: 64 });
+        return true;
+      }
+
+      await interaction.deferReply({ flags: 64 });
+      const channel = await openPrivateChannel(interaction.member, cfg).catch(err => {
+        console.error("Verify button: private channel creation failed:", err.message);
+        return null;
+      });
+      await interaction.editReply(channel
+        ? `Open your private verification channel: <#${channel.id}>.`
+        : "I couldn't open your private verification channel. Please contact the verification team.");
+      return true;
+    }
+
     if (!canReview(interaction, cfg)) {
       await interaction.reply({ content: "❌ Only staff (Manage Roles or the verification staff role) can do this.", flags: 64 });
       return true;
     }
-    let oid;
-    try { oid = new ObjectId(id); } catch { return false; }
-    const rec = await records.findOne({ _id: oid, guildId: interaction.guild.id });
-    if (!rec) {
-      await interaction.reply({ content: "❌ That record no longer exists.", flags: 64 });
-      return true;
+    let rec;
+    if (target === "channel" && interaction.isButton() && ["approve", "reject", "kick"].includes(action)) {
+      const userId = privateOwner(interaction.channel || {});
+      if (userId) {
+        rec = await records.findOne({
+          guildId: interaction.guild.id, conversationChannelId: interaction.channelId, userId, status: "pending"
+        });
+      }
+      if (!rec) {
+        await interaction.reply({ content: "There is no pending submission in this channel yet.", flags: 64 });
+        return true;
+      }
+    } else {
+      if (!ObjectId.isValid(target)) return false;
+      rec = await records.findOne({ _id: new ObjectId(target), guildId: interaction.guild.id });
+      if (!rec) {
+        await interaction.reply({ content: "❌ That record no longer exists.", flags: 64 });
+        return true;
+      }
     }
+    const id = rec._id.toString();
     if (rec.status !== "pending") {
       await interaction.reply({ content: `This request was already handled (${STATUS_LABEL[rec.status]}).`, flags: 64 });
       return true;
@@ -998,7 +1049,8 @@ export function createVerification({
 
   // ---------- /verification ----------
   async function handleCommand(interaction) {
-    const sub = interaction.options.getSubcommand();
+    const isVerifyCommand = interaction.commandName === "verify";
+    const sub = isVerifyCommand ? "unverify" : interaction.options.getSubcommand();
     const guild = interaction.guild;
     let cfg = await getGuildConfig(guild.id);
 
@@ -1098,9 +1150,12 @@ export function createVerification({
         embeds: [{
           color: 0x5865f2,
           title: `How to get verified in ${guild.name}`,
-          description: "Use the private verification channel created for you when you joined. If you cannot find it, type \`start\` here and the bot will open it. Share your details and screenshots in your private channel.",
+          description: "Click **Verify** to open your private channel. Share your details and screenshots there so staff can review them.",
           footer: { text: guild.name }
-        }]
+        }],
+        components: [new ActionRowBuilder().addComponents(
+          new ButtonBuilder().setCustomId("vf:open").setLabel("Verify").setStyle(ButtonStyle.Primary)
+        )]
       });
       return interaction.reply({ content: `✅ Posted in <#${ch.id}>. You can pin it.`, flags: 64 });
     }
@@ -1175,18 +1230,36 @@ export function createVerification({
     }
 
     if (sub === "unverify") {
-      const user = interaction.options.getUser("user");
+      const user = interaction.options.getUser(isVerifyCommand ? "account" : "user", true);
+      await interaction.deferReply({ flags: 64 });
       const member = await guild.members.fetch(user.id).catch(() => null);
-      if (!member) return interaction.reply({ content: "❌ That user isn't in this server.", flags: 64 });
-      if (isStaffMember(member)) return interaction.reply({ content: "❌ Staff members can't be sent to verification.", flags: 64 });
-      const unv = guild.roles.cache.get(cfg.verifyUnverifiedRoleId);
-      if (!unv?.editable) return interaction.reply({ content: "❌ I can't give the Unverified role (my role is below it).", flags: 64 });
-      await member.roles.add(unv, `Sent back to verification by ${interaction.user.tag}`);
-      if (cfg.verifyVerifiedRoleId) await member.roles.remove(cfg.verifyVerifiedRoleId).catch(() => {});
-      approvedMembers.delete(qKey(guild.id, user.id));
-      await setQueue(guild.id, user.id, { state: "awaiting", joinedAt: member.joinedAt });
-      const channel = await openPrivateChannel(member, cfg).catch(console.error);
-      return interaction.reply({ content: channel ? `↩️ ${user} must verify again in ${channel}.` : "The member was marked unverified, but the private channel could not be opened.", flags: 64 });
+      if (!member) return interaction.editReply("That account is not in this server.");
+      if (member.user.bot || isStaffMember(member) || (cfg.verifyStaffRoleId && member.roles.cache.has(cfg.verifyStaffRoleId))) {
+        return interaction.editReply("Choose a server member who is not a bot or verification staff.");
+      }
+
+      const unverified = guild.roles.cache.get(cfg.verifyUnverifiedRoleId);
+      if (!unverified?.editable || !member.manageable) return interaction.editReply("I can't assign the Unverified role to that member. Check my role position.");
+
+      const pending = await records.findOne({ guildId: guild.id, userId: user.id, status: "pending" });
+      if (!pending) {
+        if (cfg.verifyVerifiedRoleId && member.roles.cache.has(cfg.verifyVerifiedRoleId)) {
+          const verified = guild.roles.cache.get(cfg.verifyVerifiedRoleId);
+          if (!verified?.editable) return interaction.editReply("I can't remove that member's Verified role. Check my role position.");
+          await member.roles.remove(verified, `Verification started by ${interaction.user.tag}`);
+        }
+        await member.roles.add(unverified, `Verification started by ${interaction.user.tag}`);
+        approvedMembers.delete(qKey(guild.id, user.id));
+        await setQueue(guild.id, user.id, { state: "awaiting", joinedAt: member.joinedAt });
+      }
+
+      const channel = await openPrivateChannel(member, cfg).catch(err => {
+        console.error("Verify command: private channel creation failed:", err.message);
+        return null;
+      });
+      return interaction.editReply(channel
+        ? { content: `Private verification for ${user}: <#${channel.id}>.`, allowedMentions: { parse: [] } }
+        : "The member has a verification request, but I couldn't open their private channel. Check my Manage Channels permission.");
     }
   }
 

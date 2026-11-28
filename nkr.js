@@ -24,7 +24,7 @@ import fetch from "node-fetch";
 import express from "express";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createDashboard, createLinkCode, SETTINGS_DEFAULTS } from "./dashboard.js";
-import { createVerification, verificationCommand } from "./verification.js";
+import { createVerification, verificationCommand, verifyCommand } from "./verification.js";
 import { createAiApproval, aiAccessCommand } from "./ai-approval.js";
 
 // === Config / tokens ===
@@ -664,6 +664,7 @@ const aiApproval = createAiApproval({
 // === Slash commands list ===
 const commands = [
   verificationCommand,
+  verifyCommand,
   aiAccessCommand,
   // AI command (global)
   new SlashCommandBuilder()
@@ -945,7 +946,7 @@ async function handleInteraction(interaction) {
     }
 
     // ===== NEW: member verification + AI access =====
-    if (cmd === "verification") return verification.handleCommand(interaction);
+    if (cmd === "verification" || cmd === "verify") return verification.handleCommand(interaction);
     if (cmd === "aiaccess") return aiApproval.handleCommand(interaction);
 
     // help
