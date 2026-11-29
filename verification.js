@@ -122,6 +122,15 @@ export function fmtTime(d, tz = TIME_ZONE) {
   return local ? `${local}  (${utc})` : utc;
 }
 
+const transcriptClock = new Intl.DateTimeFormat("en-GB", {
+  timeZone: "Asia/Kolkata", hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23"
+});
+
+export function transcriptMessageHeader(message) {
+  const name = message.member?.displayName || message.author?.displayName || message.author?.username || "Unknown";
+  return `${name} (${message.author?.id ?? "?"}) ${transcriptClock.format(message.createdTimestamp)}`;
+}
+
 export function ageString(from, to = Date.now()) {
   const ms = new Date(to) - new Date(from);
   if (!(ms >= 0)) return "—";
@@ -466,8 +475,8 @@ export function createVerification({
       const chronological = [...page.values()].reverse();
       pages.unshift(chronological.map(msg => {
         const files = [...msg.attachments.values()].map(file => `[Attachment: ${file.name}]`);
-        return `[${msg.createdAt.toISOString()}] ${msg.author.tag} (${msg.author.id}): ${[msg.content, ...files].filter(Boolean).join(" ")}`;
-      }).join("\n"));
+        return [transcriptMessageHeader(msg), msg.content, ...files].filter(Boolean).join("\n");
+      }).join("\n\n"));
       if (page.size < 100) break;
       before = chronological[0].id;
     }
@@ -478,7 +487,7 @@ export function createVerification({
         files.push(part);
         part = "";
       }
-      part += page + "\n";
+      part += (part ? "\n" : "") + page + "\n";
     }
     files.push(part || "(No messages.)\n");
     return files.map((body, index) => ({
@@ -486,10 +495,9 @@ export function createVerification({
     }));
   }
 
-  async function archivePrivateChannel(guild, userId, cfg, reviewMessage, { close, channelId } = {}) {
+  async function archivePrivateChannel(guild, userId, cfg, reviewMessage, channelId) {
     const channel = guild.channels.cache.find(ch => ch.type === ChannelType.GuildText && privateOwner(ch) === userId && (!channelId || ch.id === channelId));
     if (!channel) return;
-    if (close) await channel.permissionOverwrites.edit(userId, { ViewChannel: false, SendMessages: false });
     const review = await resolveReviewChannel(guild, cfg);
     if (!review) throw new Error("The staff review channel is unavailable.");
     for (const file of await transcriptFiles(channel)) {
@@ -500,7 +508,22 @@ export function createVerification({
       if (reviewMessage?.channelId === review.id) await reviewMessage.reply(payload);
       else await review.send(payload);
     }
-    if (close) await channel.delete("Verification conversation archived");
+    return channel;
+  }
+
+  async function confirmDecision(interaction, content, channel, clearButtons = false) {
+    try {
+      await interaction.editReply({
+        content, allowedMentions: { parse: [] }, ...(clearButtons ? { components: [] } : {})
+      });
+    } catch (err) {
+      console.warn("Verify: could not send decision confirmation:", err.code || "", err.message);
+    }
+    if (channel) {
+      await channel.delete("Verification conversation archived").catch(err => {
+        console.warn("Verify: could not close archived channel:", err.code || "", err.message);
+      });
+    }
   }
 
   // ---------- Join ----------
@@ -935,17 +958,16 @@ export function createVerification({
     }
 
     const reviewMessage = await updateReviewMessage(updated, interaction.message?.id === updated.reviewMessageId ? interaction.message : null);
+    let archivedChannel;
     if (updated.conversationChannelId) {
-      await archivePrivateChannel(guild, updated.userId, cfg, reviewMessage, {
-        close: closeConversation,
-        channelId: updated.conversationChannelId
-      }).catch(err => {
+      archivedChannel = await archivePrivateChannel(guild, updated.userId, cfg, reviewMessage, updated.conversationChannelId).catch(err => {
         console.error("Verify: conversation archive failed:", err.message);
         resultText += "\n⚠️ The transcript could not be posted. The private channel was kept.";
       });
     }
     await saveToDisk(updated).catch(() => {});
-    return interaction.editReply({ content: resultText, allowedMentions: { parse: [] } });
+    return confirmDecision(interaction, resultText, closeConversation ? archivedChannel : null,
+      interaction.isRoleSelectMenu() || interaction.customId?.startsWith("vf:skiprole:"));
   }
 
   // Buttons + reject-reason modal. Returns true when handled.
@@ -1037,11 +1059,9 @@ export function createVerification({
         return true;
       }
       await interaction.deferUpdate();
-      await interaction.editReply({ components: [] });
       await decide(interaction, rec, "approve", null, role);
     } else if (interaction.isButton() && action === "skiprole") {
       await interaction.deferUpdate();
-      await interaction.editReply({ components: [] });
       await decide(interaction, rec, "approve", null);
     } else if (interaction.isModalSubmit() && ["rejectm", "kickm"].includes(action)) {
       await interaction.deferReply({ flags: 64 });
@@ -1227,10 +1247,10 @@ export function createVerification({
       const { given, problems } = await finishApproval(guild, member, cfg, rec, interaction.user);
       rec.rolesGiven = given;
       await records.insertOne(rec);
-      await archivePrivateChannel(guild, user.id, cfg, null, { close: true })
+      const archivedChannel = await archivePrivateChannel(guild, user.id, cfg, null)
         .catch(err => problems.push(`conversation archive: ${err.message}`));
       await saveToDisk(rec).catch(err => console.error("Verify: disk save failed:", err.message));
-      return interaction.editReply(`✅ ${user} is verified (${recordCode(rec)}).${given.length ? ` Gave ${given.join(", ")}.` : ""}${problems.length ? `\n⚠️ ${problems.join("; ")}` : ""}`);
+      return confirmDecision(interaction, `✅ ${user} is verified (${recordCode(rec)}).${given.length ? ` Gave ${given.join(", ")}.` : ""}${problems.length ? `\n⚠️ ${problems.join("; ")}` : ""}`, archivedChannel);
     }
 
     if (sub === "unverify") {

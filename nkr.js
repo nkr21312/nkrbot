@@ -24,7 +24,7 @@ import fetch from "node-fetch";
 import express from "express";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createDashboard, createLinkCode, SETTINGS_DEFAULTS } from "./dashboard.js";
-import { createVerification, verificationCommand, verifyCommand } from "./verification.js";
+import { createVerification, verificationCommand, verifyCommand, transcriptMessageHeader } from "./verification.js";
 import { createAiApproval, aiAccessCommand } from "./ai-approval.js";
 
 // === Config / tokens ===
@@ -289,14 +289,14 @@ const archiveBusy = new Set(); // one archive per server at a time
 const MAX_ARCHIVE_FILE_BYTES = 8 * 1024 * 1024; // each file stays under Discord's upload limit
 
 function archiveLine(m) {
-  const ts = new Date(m.createdTimestamp).toISOString().replace("T", " ").slice(0, 19) + " UTC";
-  let line = `[${ts}] ${m.author?.tag ?? "Unknown"} (${m.author?.id ?? "?"})`;
-  if (m.reference?.messageId) line += ` ↪ reply to ${m.reference.messageId}`;
-  line += `: ${m.cleanContent || (m.system ? "(system message)" : "")}`;
-  if (m.editedTimestamp) line += " (edited)";
-  for (const a of m.attachments.values()) line += `\n    📎 ${a.name} — ${a.url}`;
-  if (m.embeds.length) line += `\n    [${m.embeds.length} embed(s)]`;
-  return line;
+  const lines = [transcriptMessageHeader(m)];
+  const content = m.cleanContent || (m.system ? "(system message)" : "");
+  if (content) lines.push(content);
+  for (const a of m.attachments.values()) lines.push(`Attachment: ${a.name} — ${a.url}`);
+  if (m.reference?.messageId) lines.push(`Reply to: ${m.reference.messageId}`);
+  if (m.editedTimestamp) lines.push("(edited)");
+  if (m.embeds.length) lines.push(`[${m.embeds.length} embed(s)]`);
+  return lines.join("\n");
 }
 
 function archiveJson(m) {
@@ -327,7 +327,7 @@ function chunkByBytes(parts, max) {
 }
 
 // messages: oldest -> newest. Returns [{ name, data: Buffer }]
-function buildArchiveFiles(channel, guild, messages, format, archivedBy) {
+function buildArchiveFiles(channel, messages, format) {
   const safe = String(channel.name).replace(/[^\w-]+/g, "_").slice(0, 60) || "channel";
   const day = new Date().toISOString().slice(0, 10);
   const parts = messages.map(format === "json" ? archiveJson : archiveLine);
@@ -337,16 +337,7 @@ function buildArchiveFiles(channel, guild, messages, format, archivedBy) {
   return (chunks.length ? chunks : [[]]).map((chunk, i) => {
     const suffix = total > 1 ? `-part${i + 1}of${total}` : "";
     const name = `archive-${safe}-${day}${suffix}.${format === "json" ? "json" : "txt"}`;
-    let body;
-    if (format === "json") {
-      body = `[\n${chunk.join(",\n")}\n]`;
-    } else {
-      body =
-        `Archive of #${channel.name} (${channel.id}) — ${guild.name}\n` +
-        `Archived by ${archivedBy} on ${new Date().toISOString()}\n` +
-        `Messages in this file: ${chunk.length} (part ${i + 1}/${total})\n` +
-        `${"=".repeat(60)}\n\n${chunk.join("\n")}\n`;
-    }
+    const body = format === "json" ? `[\n${chunk.join(",\n")}\n]\n` : `${chunk.join("\n\n")}\n`;
     return { name, data: Buffer.from(body, "utf8") };
   });
 }
@@ -821,7 +812,7 @@ const commands = [
 ];
 
 // === Register slash commands ===
-client.once("ready", async () => {
+client.once("clientReady", async () => {
   console.log(`✅ Logged in as ${client.user.tag}`);
 
   const rest = new REST().setToken(DISCORD_BOT_TOKEN);
@@ -884,7 +875,7 @@ client.on("interactionCreate", interaction => {
       try {
         await handler.handleComponent(interaction);
       } catch (err) {
-        console.error("Component error:", err);
+        console.error("Component error:", err.code || "", err.message);
         const msg = { content: "⚠️ Something went wrong.", flags: 64 };
         if (interaction.deferred || interaction.replied) await interaction.followUp(msg).catch(() => {});
         else await interaction.reply(msg).catch(() => {});
@@ -894,7 +885,9 @@ client.on("interactionCreate", interaction => {
     return;
   }
   if (!interaction.isChatInputCommand()) return;
-  actionContext.run({ pending: null }, () => handleInteraction(interaction));
+  actionContext.run({ pending: null }, () => handleInteraction(interaction)).catch(err => {
+    console.error(`Slash command /${interaction.commandName} failed:`, err.code || "", err.message);
+  });
 });
 
 async function handleInteraction(interaction) {
@@ -1574,7 +1567,7 @@ async function handleInteraction(interaction) {
         if (!collected.length) return interaction.editReply("❌ That channel has no messages to archive.");
 
         collected.sort((a, b) => a.createdTimestamp - b.createdTimestamp);
-        const files = buildArchiveFiles(target, guild, collected, format, interaction.user.tag);
+        const files = buildArchiveFiles(target, collected, format);
 
         let where;
         try {
@@ -1612,7 +1605,7 @@ async function handleInteraction(interaction) {
       await sendLog(client, `🧹 ${interaction.user.tag} deleted ${deleted?.size || 0} messages in #${channel.name}`);
     }
   } catch (err) {
-    console.error("Interaction error:", err);
+    console.error("Interaction error:", err.code || "", err.message);
     try {
       if (interaction.deferred || interaction.replied) {
         await interaction.editReply({ content: "⚠️ An error occurred while processing the command.", flags: 64 });
